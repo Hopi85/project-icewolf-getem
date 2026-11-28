@@ -138,11 +138,17 @@ try {
 
     // An open Getem tab in any Icewolf window (or null).
     function findGetemTab(info) {
+      const found = findGetemTabIn(info);
+      return found ? found.tab : null;
+    }
+    // The open Getem tab together with the window it is in (or null). The window comes from the
+    // search itself: tab.ownerGlobal is not available in this script's context.
+    function findGetemTabIn(info) {
       const base = "http://127.0.0.1:" + info.port + "/";
       for (const w of Svc.wm.getEnumerator("navigator:browser")) {
         if (!w.gBrowser) continue;
         for (const tab of w.gBrowser.tabs) {
-          try { if (tab.linkedBrowser.currentURI.spec.indexOf(base) === 0) return tab; } catch (e) { }
+          try { if (tab.linkedBrowser.currentURI.spec.indexOf(base) === 0) return { tab, win: w }; } catch (e) { }
         }
       }
       return null;
@@ -171,13 +177,14 @@ try {
 
     // Shows the Getem tab (in the window where it is open), or opens it in this window.
     async function showGetem(win, info) {
-      const tab = findGetemTab(info);
-      if (tab) {
-        const owner = tab.ownerGlobal;
-        owner.gBrowser.selectedTab = tab;
-        if (owner !== win) owner.focus();
+      const found = findGetemTabIn(info);
+      if (found) {
+        found.win.gBrowser.selectedTab = found.tab;
+        if (found.win !== win) found.win.focus();
+        log("Getem tab shown");
         return;
       }
+      log("opening the Getem tab");
       await openTab(win, info);
     }
 
