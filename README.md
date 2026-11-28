@@ -36,7 +36,7 @@ Most browsers send usage data home, push accounts and AI features, and fill the 
 | 🔥 **Forget button** | A flame in the toolbar wipes your recent browsing data. |
 | 💼 **Portable version** | Runs from any folder or USB stick, no installation needed. |
 | 🔄 **Automatic updates** | New LibreWolf security updates are checked, verified and installed automatically. |
-| 🎬 **Getem built in** | Search and download videos inside a browser tab. One click on the red **G** sends the current video to the download queue. |
+| 🎬 **Getem built in** | Search series on Tubi, Pluto TV, ORF, ARD, ZDF and 3sat, or paste a link, and download inside a browser tab. One click on the red **G** sends the current page to Getem. |
 
 ---
 
@@ -59,15 +59,17 @@ Want Icewolf without Getem? Download it from the main <a href="https://github.co
 
 ## 🎬 Getem: video search & download
 
-Both versions include Getem, a video search and download tool that lives right inside Icewolf.
+Both versions include Getem 0.7.2, a video search and download tool that lives right inside Icewolf, in Icewolf's frost-blue look.
 
 | | |
 |---|---|
-| <img src="setup/assets/getem-g@2x.png" width="28" alt="G"> **One-click button** | On a video page (YouTube, TikTok, …), click the red **G** next to uBlock Origin. The link goes straight into Getem's download queue, and Getem opens in a tab if it isn't open yet. On any other page (new tab, a page without a video), the button simply starts and opens Getem. The button turns **green** when the video is queued and **red** with an explanation if something went wrong. |
+| <img src="setup/assets/getem-g@2x.png" width="28" alt="G"> **One-click button** | On a video page (YouTube, TikTok, a series page, …), click the red **G** next to uBlock Origin. Getem opens in a tab and checks the page: a single video or film can be downloaded right away, a series opens with its seasons and episodes to choose from. On any other page (new tab, settings) the button simply opens Getem. |
+| 🔎 **Search** | Type a title at the top (or press Ctrl+K): Tubi, Pluto TV, ORF ON, ARD, ZDF and 3sat are searched at the same time. Pick episodes, choose MP4, MKV or MP3 and the quality, and download. |
 | 📑 **Getem in a tab** | **Main menu (☰) → Getem** opens Getem inside Icewolf. The Start menu entry opens it in its own window. |
-| 📁 **Downloads** | Installer: saved to `Downloads\Getem`. Portable: saved to `getem\downloads` inside the portable folder, so they stay on your USB stick. You can change the folder in Getem. |
-| 🐍 **Requirement** | [Python 3.11+](https://www.python.org/downloads/) (tick *"Add Python to PATH"* during setup). On the first start, Getem installs its download components once; a window shows the progress. |
-| 🔐 **Safe by design** | Getem runs as a small local server that is only reachable from your own PC (`127.0.0.1`) and needs a new random key on every start. Websites can't talk to it, and the key never appears in the address bar or your history (the Getem tab is opened with a one-time code). It stops by itself when it's no longer used. |
+| 📁 **Downloads** | Installer: saved to `Downloads\Getem`. Portable: saved to `getem\downloads` inside the portable folder, so they stay on your USB stick. You can change the folder in Getem's settings. |
+| 📦 **Nothing to install** | Getem brings its own Python, ffmpeg and tools. No Python installation, no setup window on first use. yt-dlp (the part that follows website changes) can be updated from Getem's settings. |
+| 🇺🇸 **Load via USA (optional)** | Tubi and Pluto TV's US catalogue are blocked in Europe. A switch in Getem (off by default) routes only Getem's own connections through Tor or your own WireGuard file. Check that this is allowed for you and by the service. |
+| 🔐 **Safe by design** | Getem runs as a small local server that is only reachable from your own PC (`127.0.0.1`) and needs a new random key on every start. Websites can't talk to it, and the key never appears in the address bar or your history (the Getem tab is opened with a one-time code). It stops by itself when it's no longer used, and at once when Icewolf closes. Every component is checked when Icewolf is built: fixed versions with SHA256 checksums, and digital signatures where the maker signs (Python, Deno). |
 
 > ⚖ **Use responsibly.** Getem is meant for private copies of content you're allowed to download. Respect copyright and each service's terms. Getem can't download DRM-protected content such as Netflix or Disney+. Downloading from some sites may still be restricted by law in your country (e.g. if it works around a site's technical protection), so check what applies to you.
 
@@ -99,6 +101,7 @@ All settings are **locked**, so updates can't bring anything back.
 - **Verified engine:** every build and every update checks LibreWolf's official checksum and the digital signature of every program file (each one must be signed by LibreWolf's publisher; only Microsoft's C++ runtime files may carry Microsoft's signature). If anything doesn't match, it stops. Note: `icewolf.exe` itself is a rebranded copy of LibreWolf's signed `librewolf.exe`, so it carries no signature (Windows may warn about it, see the note on the setup above).
 - **Deliberate trade-offs (inherited from LibreWolf):** Google Safe Browsing is off (it would send data to Google), and certificate revocation is checked with CRLite instead of OCSP (OCSP tells the certificate authority which sites you visit). Encrypted DNS falls back to your normal DNS if Quad9 can't be reached, so the browser keeps working on networks that block it.
 - **The only connections left:** engine updates, uBlock filter lists, security blocklists and encrypted DNS. None of them sends browsing or usage data.
+- **Getem** connects only while it runs: to the sites and catalogues you search or download from, and to PyPI to check for a new yt-dlp. With "Load via USA" on, Getem's own connections to Tubi and Pluto go through Tor or your WireGuard server.
 
 ---
 
@@ -109,19 +112,22 @@ All settings are **locked**, so updates can't bring anything back.
 - **Netflix / Spotify don't play?** DRM (Widevine) is off by default, and Icewolf switches it off again on every start. To keep it on, open `user.js` in your profile folder (portable: `profile\user.js`), change `media.eme.enabled` to `true`, and restart Icewolf.
 - **A 3D site or game doesn't load?** WebGL is off for privacy. Set `webgl.disabled` to `false` in `user.js`.
 - **Pin to taskbar:** open the Start menu, right-click **Icewolf**, choose **Pin to taskbar**.
-- **Getem problem?** Errors appear in a message box. For details, send `getem-button-log.txt` (browser profile folder) plus `host-log.txt` and `server-log.txt` from Getem's `.cache` folder (installer: `%LOCALAPPDATA%\Icewolf\Getem\.cache`, portable: `getem\.cache`).
+- **Getem problem?** Errors appear in a message box. For details, send `getem-button-log.txt` (browser profile folder) plus `host-log.txt` and `server-log.txt` from Getem's `.cache` folder (installer: `%LOCALAPPDATA%\Icewolf\Getem\.cache`, portable: `getem\.cache`), and `launcher-log.txt` from `%APPDATA%\Icewolf` (installer).
+- **First start after installing or updating:** Icewolf unpacks Getem for your Windows account in the background (about 250 MB, a few seconds to a minute). If you click Getem during that time, it opens as soon as it's ready.
 
 ---
 
 ## 🔧 Build it yourself
 
-No extra software needed, only Windows' built-in tools:
+Only Windows' built-in tools and an internet connection are needed:
 
 1. Download this repository (**Code → Download ZIP**) and extract it.
 2. Double-click **`Build-Icewolf-Setup.bat`**.
 3. The `dist` folder opens with the installer and the portable version, both with Getem.
 
 The build downloads the newest signed LibreWolf release from LibreWolf's official servers and **stops unless** the checksum matches and every program file is validly signed by LibreWolf's publisher (or, for Microsoft's C++ runtime files, by Microsoft). The installer checks the signatures again on each PC. If something fails, `build-log.txt` explains why.
+
+For Getem, the build also downloads its embedded Python (python.org), Deno, Tor, wireproxy and the Python packages (PyPI), each with a fixed version and SHA256 checksum, and builds Getem's interface with Node.js (if Node.js isn't installed, a fixed portable version is downloaded and checked). Downloads are kept in `build-cache\getem`, so the next build is faster.
 
 GitHub also builds Icewolf automatically every week and for every version tag (`v1.0`, `v1.1`, …), see [`.github/workflows`](.github/workflows).
 
@@ -133,7 +139,8 @@ GitHub also builds Icewolf automatically every week and for every version tag (`
 | `build.ps1`, `Build-Icewolf-Setup.bat` | Build script and one-click starter |
 | `setup/` | Installer, portable launcher and updater (C#) |
 | `icewolf/config/` | Browser settings: `user.js`, policies, locked prefs, theme (`userChrome.css`, `userContent.css`) |
-| `icewolf/getem/`, `icewolf/getem-tab/` | Getem (Python) and its browser-tab server |
+| `icewolf/getem/` | Getem 0.7.2 (Python + React interface in `frontend/`), English, Icewolf colours |
+| `icewolf/getem-tab/` | Getem's browser-tab server, `build_runtime.py` (builds Getem's runtime) and `requirements-locked.txt` (package checksums) |
 | `setup/GetemHost.cs`, `setup/getem-tab.js` | Getem launcher and the in-browser button / menu entry |
 | `icewolf/branding/`, `setup/assets/` | Logo and artwork |
 
@@ -146,7 +153,7 @@ GitHub also builds Icewolf automatically every week and for every version tag (`
 - **Project Icewolf** is licensed under the **[Mozilla Public License 2.0](LICENSE)**.
 - **Browser engine:** [LibreWolf](https://librewolf.net), based on Mozilla Firefox (MPL 2.0). The release files contain LibreWolf's signed program files. Source code: <https://codeberg.org/librewolf>.
 - **Ad blocker:** uBlock Origin (GPLv3), bundled by LibreWolf.
-- **Getem** uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) and other open-source Python packages, which are downloaded on first start under their own licenses.
+- **Getem** includes [Python](https://www.python.org) (PSF License), [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) and other open-source Python packages, [ffmpeg](https://ffmpeg.org) (from [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg); GPL, source code at ffmpeg.org), [Deno](https://deno.com) (MIT), [Tor](https://www.torproject.org) (BSD) and [wireproxy](https://github.com/windtf/wireproxy) (ISC), each under its own license.
 
 Icewolf is an independent project and not affiliated with LibreWolf or Mozilla. Firefox is a trademark of the Mozilla Foundation.
 

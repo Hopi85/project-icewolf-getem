@@ -155,20 +155,99 @@ function New-ZipFromFolder([string]$src, [string]$zipPath) {
 
 # ------------------------------------------------------------ Getem (only in the "with Getem" project)
 # Project Icewolf (main repository) contains no Getem files and builds the two plain versions.
-# The Getem edition (separate repository) contains them and builds all four versions.
+# The Getem edition (separate repository) contains them and builds the Getem versions.
 $WithGetem = $true
-foreach ($need in 'icewolf\getem\app.py', 'icewolf\getem-tab\server.py', 'setup\GetemHost.cs') {
+foreach ($need in 'icewolf\getem\getem\app.py', 'icewolf\getem\build.py', 'icewolf\getem-tab\server.py',
+                  'icewolf\getem-tab\build_runtime.py', 'setup\GetemHost.cs') {
     if (-not (Test-Path -LiteralPath (Join-Path $Root $need))) { $WithGetem = $false }
 }
+
+# Downloads Getem's build needs, pinned by SHA256; kept in build-cache\getem so a rebuild works offline.
+function Get-Pinned([string]$url, [string]$sha256, [string]$folder) {
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $file = Join-Path $folder ($url.Substring($url.LastIndexOf('/') + 1))
+    if (-not (Test-Path -LiteralPath $file)) {
+        Step "Downloading $url"
+        Invoke-WebRequest -Uri $url -OutFile "$file.part" -UseBasicParsing -Headers @{ 'User-Agent' = 'Icewolf-Build' }
+        Move-Item -LiteralPath "$file.part" -Destination $file -Force
+    }
+    $got = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($got -ne $sha256.ToLowerInvariant()) {
+        Remove-Item -LiteralPath $file -Force
+        Fail "Checksum mismatch for $url - download deleted.`n        expected $sha256`n        got      $got"
+    }
+    return $file
+}
+# Every .exe/.dll/.pyd directly in $folder must be validly signed by $org (or by Microsoft for its C runtime).
+function Assert-SignedBy([string]$folder, [string]$org, [string]$filter) {
+    $bad = @()
+    Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -match $filter } | ForEach-Object {
+        $s = Get-AuthenticodeSignature -LiteralPath $_.FullName
+        $ok = $s.Status -eq [System.Management.Automation.SignatureStatus]::Valid -and
+              ((Test-Subject $s.SignerCertificate.Subject $org) -or
+               (($_.Name -match $msRuntime) -and (Test-Subject $s.SignerCertificate.Subject 'Microsoft Corporation')))
+        if (-not $ok) { $bad += "$($_.Name): $($s.Status) $(if ($s.SignerCertificate) { $s.SignerCertificate.Subject })" }
+    }
+    if ($bad.Count -gt 0) { Fail ("Signature check failed (expected '$org'):`n        " + ($bad -join "`n        ")) }
+}
+
 if ($WithGetem) {
-Step 'Packaging Getem...'
-# Getem with tab support (local server + one-click button) - the same for installer and portable
-$getemSrc = Join-Path $Build 'getem-src'
-if (Test-Path -LiteralPath $getemSrc) { Remove-Item -LiteralPath $getemSrc -Recurse -Force }
-Copy-Item -LiteralPath (Join-Path $Root 'icewolf\getem') -Destination $getemSrc -Recurse
-Copy-Item -Path (Join-Path $Root 'icewolf\getem-tab\*') -Destination $getemSrc -Force
-$getemZip = Join-Path $Build 'getem.zip'
-New-ZipFromFolder $getemSrc $getemZip
+    Step 'Building Getem (its own Python, packages, tools and interface)...'
+    $getemSrc  = Join-Path $Root 'icewolf\getem'
+    $getemTab  = Join-Path $Root 'icewolf\getem-tab'
+    $getemOut  = Join-Path $Build 'getem-runtime'       # becomes getem.zip and the portable "getem" folder
+    $getemDl   = if ($env:GETEM_DOWNLOADS) { $env:GETEM_DOWNLOADS } else { Join-Path $Root 'build-cache\getem' }
+
+    # 1. Getem's embedded Python - the version and SHA256 pinned in Getem's build.py
+    $buildPy = Get-Content -LiteralPath (Join-Path $getemSrc 'build.py') -Raw
+    if ($buildPy -notmatch 'PYTHON_VERSION\s*=\s*"(\d+\.\d+\.\d+)"') { Fail 'PYTHON_VERSION not found in icewolf\getem\build.py' }
+    $pyVer = $Matches[1]
+    if ($buildPy -notmatch '(?s)PYTHON_ZIP\s*=\s*\(f?"[^"]+",\s*"([0-9a-f]{64})"\)') { Fail 'PYTHON_ZIP hash not found in icewolf\getem\build.py' }
+    $pyZip = Get-Pinned "https://www.python.org/ftp/python/$pyVer/python-$pyVer-embed-amd64.zip" $Matches[1] $getemDl
+    [IO.Compression.ZipFile]::ExtractToDirectory($pyZip, (Join-Path $getemOut 'python'))
+    # python.org signs every program file of the embeddable package (vcruntime: Microsoft)
+    Assert-SignedBy (Join-Path $getemOut 'python') 'Python Software Foundation' '\.(exe|dll|pyd)$'
+    Step "Getem's Python ${pyVer}: checksum and signatures OK"
+
+    # 2. Node.js builds Getem's interface (frontend). Use the installed one if it is new enough (Vite needs
+    #    20.19+ or 22.12+), otherwise a pinned portable Node.js (checksum + OpenJS Foundation signature).
+    $nodeOk = $false
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    if ($nodeCmd -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+        $nv = ((& node --version) -replace '^v', '').Split('.') | ForEach-Object { [int]$_ }
+        $nodeOk = ($nv[0] -eq 20 -and $nv[1] -ge 19) -or ($nv[0] -eq 22 -and $nv[1] -ge 12) -or ($nv[0] -ge 23)
+        Step "Node.js $(& node --version) found$(if (-not $nodeOk) { ' - too old for the interface build' })"
+    }
+    if (-not $nodeOk) {
+        $nodeVer = 'v24.22.3'
+        $nodeZip = Get-Pinned "https://nodejs.org/dist/$nodeVer/node-$nodeVer-win-x64.zip" 'e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f' $getemDl
+        $nodeRoot = Join-Path $Build 'node'
+        [IO.Compression.ZipFile]::ExtractToDirectory($nodeZip, $nodeRoot)
+        $nodeDir = Join-Path $nodeRoot "node-$nodeVer-win-x64"
+        Assert-SignedBy $nodeDir 'OpenJS Foundation' '^node\.exe$'
+        $env:PATH = "$nodeDir;$env:PATH"
+        Step "Using portable Node.js $nodeVer (checksum and signature OK)"
+    }
+
+    # 3. Packages (pip --require-hashes), Deno/Tor/wireproxy/ffmpeg, the interface and Getem's files
+    # Error messages (stderr) go into build-log.txt too. In Windows PowerShell 5 a redirected stderr line
+    # counts as an error record, so errors must not stop the script here; the exit code decides.
+    $eap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & (Join-Path $getemOut 'python\python.exe') (Join-Path $getemTab 'build_runtime.py') $getemSrc $getemTab $getemOut $getemDl 2>&1 |
+        ForEach-Object { Write-Host "$_" }
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $eap
+    if ($rc -ne 0) { Fail "Building Getem failed (exit code $rc). See messages above." }
+    Assert-SignedBy (Join-Path $getemOut '.tools') 'Deno Land Inc.' '^deno\.exe$'
+
+    # 4. One package for the installer; its hash tells each user's Icewolf.exe when Getem changed
+    $getemZip = Join-Path $Build 'getem.zip'
+    Step 'Packing Getem...'
+    New-ZipFromFolder $getemOut $getemZip
+    $getemVersion = (Get-FileHash -LiteralPath $getemZip -Algorithm SHA256).Hash.Substring(0, 16).ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $Build 'getem-version.txt'), $getemVersion)
+    Step ("Getem package: {0:N0} MB, version {1}" -f ((Get-Item -LiteralPath $getemZip).Length / 1MB), $getemVersion)
 } else {
     Step 'No Getem files in this project - building Icewolf without Getem.'
 }
@@ -232,8 +311,8 @@ try {
         '/resource:build\userChrome.css,userChrome.css',
         '/resource:build\userContent.css,userContent.css'
     )
+    # (Getem's package is not embedded here: the setup puts it into Program Files\Icewolf\getem-package)
     $launcherArgs = $base + $layerRes + @('/win32manifest:setup\portable.manifest', '/define:LAUNCHER')
-    if ($WithGetem) { $launcherArgs += '/resource:build\getem.zip,getem.zip' }
     Step 'Compiling launcher (installed version)...'
     & $csc @launcherArgs '/out:build\Icewolf-Launcher.exe' @sources | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) { Fail "Compiling the launcher failed (exit code $LASTEXITCODE). See messages above." }
@@ -244,7 +323,8 @@ try {
         '/resource:build\Icewolf-Uninstall.exe,Uninstaller.exe',
         '/resource:build\Icewolf-Launcher.exe,Launcher.exe'
     )
-    $getemRes = @('/resource:build\getem.zip,getem.zip', '/resource:build\GetemHost.exe,GetemHost.exe')
+    $getemRes = @('/resource:build\getem.zip,getem.zip', '/resource:build\getem-version.txt,getem-version.txt',
+                  '/resource:build\GetemHost.exe,GetemHost.exe')
 
     if (-not $WithGetem) {      # the Getem Edition only ships the Getem versions
     Step 'Compiling setup.exe (Icewolf)...'
@@ -308,7 +388,7 @@ $pZip = New-PortableZip "IcewolfPortable-$Version.zip"
 
 if ($WithGetem) {
 Step 'Packing Icewolf Portable with Getem (Getem inside a tab + one-click button)...'
-Copy-Item -LiteralPath $getemSrc -Destination (Join-Path $pd 'getem') -Recurse
+Copy-Item -LiteralPath $getemOut -Destination (Join-Path $pd 'getem') -Recurse
 New-Item -ItemType Directory -Path (Join-Path $pd 'getem-host') -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $Build 'GetemHost.exe') -Destination (Join-Path $pd 'getem-host')
 $gt = Start-Process -FilePath (Join-Path $pd 'Icewolf.exe') -ArgumentList '/install-getem-tab', ('"' + (Join-Path $pd 'engine') + '"') -Wait -PassThru

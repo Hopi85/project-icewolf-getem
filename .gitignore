@@ -1,0 +1,10 @@
+build/
+dist/
+build-log.txt
+build-cache/
+icewolf/getem/.venv/
+icewolf/getem/.cache/
+icewolf/getem/.tools/
+icewolf/getem/downloads/
+icewolf/getem/getem/web/
+icewolf/getem/frontend/node_modules/
