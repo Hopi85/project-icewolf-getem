@@ -20,7 +20,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60       # Getem's runtime (Python, packages, tools, interface) is built too
     outputs:
       version: ${{ steps.build.outputs.version }}
     steps:
@@ -70,7 +70,7 @@ jobs:
 
           - **Installer:** run the .exe. Windows may show "Windows protected your PC": click *More info* -> *Run anyway* (the setup is not code-signed).
           - **Portable:** extract the .zip anywhere and start Icewolf.exe.
-          - **Getem** needs Python 3.11+ from python.org ("Add Python to PATH"). Use it only for private copies of content you're allowed to download.
+          - **Getem** brings everything it needs (its own Python, ffmpeg and tools), nothing else to install. Use it only for private copies of content you're allowed to download.
           - Each file has a .sha256 file to check that the download wasn't altered.
           EOF
           # File names get the Icewolf version from the release tag instead of the engine version:
