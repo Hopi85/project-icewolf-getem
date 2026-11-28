@@ -1,7 +1,8 @@
 /* ICEWOLF-GETEM-BEGIN
  * Icewolf Getem Edition:
- *  - Main menu > Getem opens Getem inside an Icewolf tab (Shift+click: update components)
- *  - Toolbar button next to uBlock Origin: one click sends the current page to Getem
+ *  - Main menu > Getem opens Getem inside an Icewolf tab
+ *  - Toolbar button next to uBlock Origin: one click sends the current page to Getem, which
+ *    checks it and shows what it found (series, film, video) in its link window
  *  - One-time restore of the Downloads toolbar button
  * Getem runs as a local server on 127.0.0.1 with a random per-start key (see getem\server.py).
  * The key stays in this script: the Getem tab is opened with a one-time code instead, so the key
@@ -17,7 +18,7 @@ try {
     const GRAB = "icewolf-getem-grab";
     const GRAB_PLACED = "icewolf.getemgrab.placed";
     const TOOLBAR_PREF = "icewolf.toolbar.restored.1";
-    const GRAB_TIP = "Getem: send this video to Getem (on other pages: open Getem)";
+    const GRAB_TIP = "Getem: check this page for videos in Getem (on other pages: open Getem)";
     const GRAB_ICON = "data:image/png;base64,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";   // red circle, yellow "G" (64 px PNG)
 
     // ------------------------------------------------------------ log (profile\getem-button-log.txt)
@@ -47,8 +48,8 @@ try {
     function helper() { const f = rootDir(); f.append("getem-host"); f.append("GetemHost.exe"); return f; }
     function getemDir() {
       const p = rootDir(); p.append("getem");
-      const app = p.clone(); app.append("app.py");
-      if (app.exists()) return p;
+      const starter = p.clone(); starter.append("icewolf_server.py");
+      if (starter.exists()) return p;
       const l = Svc.dirsvc.get("LocalAppData", Ci.nsIFile); l.append("Icewolf"); l.append("Getem");
       return l;
     }
@@ -92,8 +93,8 @@ try {
       } catch (e) { return false; }
     }
 
-    // Starts Getem once and waits until it is really running. The first start installs
-    // Getem's components (a console window shows the progress) - that can take several minutes.
+    // Starts Getem once and waits until it is really running (Getem brings its own Python, so this
+    // takes a few seconds; the first start after an update can take a little longer).
     let starting = null;
     async function ensureServer(win, onWait) {
       const old = await readServer(win);
@@ -110,7 +111,7 @@ try {
                                           : "The Getem helper failed (exit code " + code + ").");
           }
           const startedAt = Date.now();
-          for (let i = 0; i < 1800; i++) {          // up to 15 minutes (first start installs components)
+          for (let i = 0; i < 240; i++) {           // up to 2 minutes
             await new Promise((r) => win.setTimeout(r, 500));
             const info = await readServer(win);
             if (info && (!old || info.token !== old.token) && await alive(win, info)) {
@@ -125,11 +126,11 @@ try {
                 const t = await readText(win, f);
                 if (t.indexOf("GETEM-SERVER-FAILED") >= 0)
                   throw new Error("Getem stopped with an error:\n\n" + lastLines(t, 6) +
-                                  "\n\n(full text: getem\\.cache\\server-log.txt)");
+                                  "\n\n(full text: " + f.path + ")");
               }
             }
           }
-          throw new Error("Getem did not start within 15 minutes. Is Python 3.11+ installed? Check the installation window.");
+          throw new Error("Getem did not start within 2 minutes.\n\n(details: " + cacheFile("server-log.txt").path + ")");
         })().finally(() => { starting = null; });
       }
       return starting;
@@ -168,6 +169,18 @@ try {
       try { return uri.scheme + "://" + uri.host; } catch (e) { return "(unknown)"; }
     }
 
+    // Shows the Getem tab (in the window where it is open), or opens it in this window.
+    async function showGetem(win, info) {
+      const tab = findGetemTab(info);
+      if (tab) {
+        const owner = tab.ownerGlobal;
+        owner.gBrowser.selectedTab = tab;
+        if (owner !== win) owner.focus();
+        return;
+      }
+      await openTab(win, info);
+    }
+
     async function openGetem(win) {
       try { await openTab(win, await ensureServer(win)); }
       catch (e) { log("ERROR " + e.message); showError(win, "Getem could not be opened:\n\n" + e.message); }
@@ -196,7 +209,7 @@ try {
       if (!uri || (uri.scheme !== "https" && uri.scheme !== "http") || uri.host === "127.0.0.1") {
         flash(button, "busy", "Starting Getem…");
         try {
-          const info = await ensureServer(win, () => flash(button, "busy", "Starting Getem… (first start installs its components)"));
+          const info = await ensureServer(win, () => flash(button, "busy", "Starting Getem…"));
           await openTab(win, info);
           flash(button, "ok", "Getem is open");
         } catch (e) {
@@ -206,29 +219,23 @@ try {
         }
         return;
       }
-      flash(button, "busy", "Checking the link with Getem…");
+      flash(button, "busy", "Sending the page to Getem…");
       try {
         const info = await ensureServer(win, () =>
-          flash(button, "busy", "Starting Getem… the link is sent automatically as soon as it is ready."));
-        flash(button, "busy", "Checking the link with Getem…");
-        const r = await win.fetch("http://127.0.0.1:" + info.port + "/api/add_links", {
+          flash(button, "busy", "Starting Getem… the page is sent as soon as it is ready."));
+        // Getem checks the page itself and shows the result (series, film, video or an error) in its
+        // link window, where you choose what to download.
+        const r = await win.fetch("http://127.0.0.1:" + info.port + "/link", {
           method: "POST", cache: "no-store",
           headers: { "Content-Type": "application/json", "X-Getem-Token": info.token },
-          body: JSON.stringify([uri.spec])
+          body: JSON.stringify({ url: uri.spec })
         });
-        const res = await r.json();
-        log("add_links " + siteOf(uri) + " -> HTTP " + r.status + (res && res.error ? " (rejected)" : "") +
-            (res && res.failures && res.failures.length ? " (no video)" : ""));
-        if (!r.ok || res.error) throw new Error(res.error || ("error " + r.status));
-        if (res.failures && res.failures.length) {
-          // Getem is running but found no video on this page: show Getem anyway (e.g. to search).
-          flash(button, "error", "No video found on this page - Getem is open for searching.");
-          if (!findGetemTab(info)) await openTab(win, info);
-          return;
-        }
-        flash(button, "ok", "Added to the Getem queue ✓");
-        // Getem not open yet? Then open it in a tab (with the link already in the queue).
-        if (!findGetemTab(info)) await openTab(win, info);
+        let res = {};
+        try { res = await r.json(); } catch (e) { }
+        log("send page " + siteOf(uri) + " -> HTTP " + r.status);
+        if (!r.ok) throw new Error((res && res.error) || ("error " + r.status));
+        await showGetem(win, info);
+        flash(button, "ok", "Sent to Getem ✓");
       } catch (e) {
         log("ERROR " + e.message);
         flash(button, "error", "Getem: " + e.message);
@@ -317,11 +324,10 @@ try {
       item.id = ITEM;
       item.className = "subviewbutton";
       item.setAttribute("label", "Getem");
-      item.setAttribute("tooltiptext", "Open Getem in a tab\nShift+click: update download components");
-      item.addEventListener("command", (event) => {
+      item.setAttribute("tooltiptext", "Open Getem (video search & download) in a tab");
+      item.addEventListener("command", () => {
         try { win.PanelUI.hide(); } catch (e) { }
-        if (event && event.shiftKey) { try { runHelper("/update"); } catch (e) { Cu.reportError(e); } }
-        else openGetem(win);
+        openGetem(win);
       });
       anchor.after(item);
     }

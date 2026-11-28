@@ -1,4 +1,5 @@
 """Icewolf Getem: starts Getem as a local server for the browser tab.
+Run by GetemHost.exe with Getem's own embedded Python:  python\\pythonw.exe icewolf_server.py --browser-pid N
 pythonw has no console, so every message and error goes to .cache/server-log.txt -
 Icewolf shows the error from there if Getem cannot start.
 
@@ -25,7 +26,8 @@ def _browser_pid():
 
 def _kill_children_with_us():
     """Puts this process into a Windows job object that ends every helper program it starts
-    (yt-dlp's ffmpeg etc.) when Getem ends - nothing is left running in the background."""
+    (yt-dlp's ffmpeg, Tor, the hidden browser of the player fallback ...) when Getem ends -
+    nothing is left running in the background."""
     if os.name != "nt":
         return
     try:
@@ -69,11 +71,13 @@ def _kill_children_with_us():
 
 
 try:
+    print("Getem", sys.version.split()[0], "from", ROOT)
     _kill_children_with_us()
-    sys.path.insert(0, str(ROOT))
-    import app
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from getem import app as getem_app
     import server
-    server.run(app.Api(), app.ROOT, browser_pid=_browser_pid())
+    server.run(getem_app.Api(), getem_app.ROOT, browser_pid=_browser_pid())
 except SystemExit:
     raise
 except BaseException:

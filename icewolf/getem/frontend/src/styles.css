@@ -1,0 +1,144 @@
+@import "tailwindcss";
+
+/* Icewolf Getem Edition: the browser's frost-blue palette (same colours as Icewolf's userChrome.css).
+   The palette changes only here. Every text colour reaches at least 4.5:1 on the surfaces it is used on. */
+:root {
+  --bg: #07162d; /* Icewolf window */
+  --side: #0a1d3a;
+  --s1: #0c2447; /* Icewolf toolbar */
+  --s2: #13355f; /* Icewolf selected tab, fields */
+  --s3: #1a4277;
+  --line: rgba(95, 180, 255, 0.12);
+  --line-2: rgba(95, 180, 255, 0.22);
+  --ink: #e6f4ff; /* Icewolf snow */
+  --ink-2: #c4def5;
+  --mute: #9cc3e8;
+  --faint: #7fa6cf;
+  --accent: #5fb4ff; /* Icewolf frost */
+  --on-accent: #07162d;
+  --accent-soft: rgba(95, 180, 255, 0.16);
+  --accent-hover: #8ccaff;
+  --glow: #00d5ff; /* Icewolf focus colour */
+  --scrim: rgba(3, 10, 22, 0.62);
+  --ok: #3ddc84;
+  --warn: #f0b429;
+  --r-lg: 12px;
+  --r: 8px;
+  --r-sm: 4px;
+  --font: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  --step--1: 12.5px;
+  --step-desc: 13.5px;
+  --step-0: 14px;
+  --step-1: 15.5px;
+  --step-brand: 17px;
+  --step-2: 20px;
+  --step-3: 28px;
+  --step-4: 40px;
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-side: var(--side);
+  --color-s1: var(--s1);
+  --color-s2: var(--s2);
+  --color-s3: var(--s3);
+  --color-line: var(--line);
+  --color-line-2: var(--line-2);
+  --color-ink: var(--ink);
+  --color-ink-2: var(--ink-2);
+  --color-mute: var(--mute);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-hover: var(--accent-hover);
+  --color-scrim: var(--scrim);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+
+  --radius-sm: var(--r-sm);
+  --radius-md: var(--r);
+  --radius-lg: var(--r-lg);
+  --radius-xl: 14px;
+
+  --font-sans: var(--font);
+  --font-display: var(--font-display);
+
+  --text-sm: var(--step--1);
+  --text-desc: var(--step-desc);
+  --text-base: var(--step-0);
+  --text-md: var(--step-1);
+  --text-brand: var(--step-brand);
+  --text-xl: var(--step-2);
+  --text-3xl: var(--step-3);
+  --text-5xl: var(--step-4);
+
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(95, 180, 255, 0.08);
+  --breakpoint-desk: 51.3125rem;
+
+  /* Rückmeldung beim Erscheinen der Auswahl-Leiste; transform statt translate, damit die Zentrierung bleibt. */
+  --animate-rise: rise 180ms ease-out;
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--line);
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+  body {
+    /* the same soft top light as Icewolf's toolbar */
+    background: linear-gradient(180deg, #0a1f3e 0%, var(--bg) 320px) var(--bg);
+    color: var(--ink);
+    font: var(--step-0) / 1.5 var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--glow);
+    outline-offset: 2px;
+  }
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+  ::-webkit-scrollbar {
+    width: 12px;
+    height: 12px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--s3);
+    border-radius: 12px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  /* Systemeinstellung „Bewegung reduzieren“ geht jeder Animation vor. */
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    ::before,
+    ::after {
+      /* biome-ignore lint/complexity/noImportantStyles: muss Utility-Klassen überstimmen */
+      transition: none !important;
+      /* biome-ignore lint/complexity/noImportantStyles: muss Utility-Klassen überstimmen */
+      animation: none !important;
+    }
+  }
+}

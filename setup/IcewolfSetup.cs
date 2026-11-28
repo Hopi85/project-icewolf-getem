@@ -209,6 +209,12 @@ namespace Icewolf.Setup
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Icewolf", "Getem"); }
         }
         public static string GetemHostDir   { get { return Path.Combine(InstallDir, "getem-host"); } }
+        /// <summary>Getem's program package (getem.zip + its version), written by the setup (admin-only folder).
+        /// Each user's Icewolf.exe unpacks it into that user's GetemDir. Not named "getem": that name means a
+        /// portable Getem folder to Rebrand.InstallScripts.</summary>
+        public static string GetemPackageDir { get { return Path.Combine(InstallDir, "getem-package"); } }
+        public static string GetemPackage    { get { return Path.Combine(GetemPackageDir, "getem.zip"); } }
+        public static string GetemPackageVersion { get { return Path.Combine(GetemPackageDir, "getem-version.txt"); } }
         public static string GetemLnk
         {
             get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Getem.lnk"); }
@@ -524,10 +530,14 @@ namespace Icewolf.Setup
                 Getem.UnregisterHost(RegistryHive.LocalMachine);     // from an earlier Icewolf version
                 if (Getem.Bundled)
                 {
-                    // Getem: helper + browser button. Its program files are copied for each user by Icewolf.exe.
+                    // Getem: helper + browser button + its program package. Icewolf.exe unpacks the package
+                    // for each user (unelevated) into %LOCALAPPDATA%\Icewolf\Getem.
                     progress(0.84, "Installing Getem...");
                     Directory.CreateDirectory(Paths.GetemHostDir);
                     Res.Extract("GetemHost.exe", Path.Combine(Paths.GetemHostDir, "GetemHost.exe"));
+                    Directory.CreateDirectory(Paths.GetemPackageDir);
+                    Res.Extract("getem.zip", Paths.GetemPackage);
+                    Res.Extract("getem-version.txt", Paths.GetemPackageVersion);
                     Rebrand.InstallGetemButton(Paths.EngineDir);
                 }
                 else
@@ -535,6 +545,7 @@ namespace Icewolf.Setup
                     // Version without Getem: remove the helper of an earlier "with Getem" install
                     // (Getem data in %LOCALAPPDATA%\Icewolf\Getem is kept)
                     DeleteDir(Paths.GetemHostDir);
+                    DeleteDir(Paths.GetemPackageDir);
                     TryDeleteFile(Paths.CommonGetemLnk);
                     Rebrand.InstallScripts(Paths.EngineDir);          // core script only
                 }
@@ -1810,34 +1821,156 @@ namespace Icewolf.Setup
     /// </summary>
     internal static class Getem
     {
-        /// <summary>True for the "Icewolf with Getem" setup / launcher.</summary>
+        /// <summary>True for the "Icewolf with Getem" setup.</summary>
         public static bool Bundled { get { return Res.Has("getem.zip"); } }
+
+        /// <summary>True when the installed Icewolf has Getem (its package in Program Files). Used by Icewolf.exe.</summary>
+        public static bool Installed
+        {
+            get { return File.Exists(Paths.GetemPackage) && File.Exists(Paths.GetemPackageVersion); }
+        }
+
+        /// <summary>Getem's program parts in its folder. Everything else there (config.json, sites.json,
+        /// .cache with the download list, downloads/) belongs to the user and is never touched.</summary>
+        private static readonly string[] ProgramParts =
+            { "python", ".tools", "getem", "ui", "README.md", "icewolf_server.py", "server.py" };
+        /// <summary>Program files of Getem before Icewolf 2.0 (Python environment installed on first use).</summary>
+        private static readonly string[] LegacyParts =
+            { ".venv", "app.py", "catalog.py", "discovery.py", "plex_download.py", "pluto_catalog.py", "pluto_download.py",
+              "tiktok_download.py", "Start.cmd", "Update.cmd", "Aktualisieren.cmd", "requirements.txt", ".setup-running",
+              "__pycache__" };
+        /// <summary>Held (opened exclusively) while Getem's files are replaced; GetemHost.exe waits for it.</summary>
+        public const string UpdateLockName = ".icewolf-updating";
+        private const string VersionStampName = "icewolf-getem-version.txt";
 
         [DllImport("shell32.dll")]
         private static extern int SHGetKnownFolderPath([MarshalAs(UnmanagedType.LPStruct)] Guid id, uint flags, IntPtr token, out IntPtr path);
         private static readonly Guid FOLDERID_Downloads = new Guid("374DE290-123F-4565-9164-39C4925E467B");
 
         /// <summary>
-        /// Copies the Getem program files into targetDir. Existing user data there
-        /// (.venv, .cache, downloads) is kept. Optionally sets the default download folder
-        /// to "Downloads\Getem" for a fresh installation.
+        /// Checks whether this user's Getem folder has the Getem version of this Icewolf. If not, it takes the
+        /// update lock (so GetemHost.exe waits) and returns the pending update; Run() does the slow part later,
+        /// after the browser has started. Returns null when Getem is up to date.
         /// </summary>
-        public static void InstallFiles(string tmp, string targetDir, bool useUserDownloads)
+        public static PendingUpdate PrepareUpdate(Action<string> log)
         {
-            string zip = Path.Combine(tmp, "getem.zip");
-            Res.Extract("getem.zip", zip);
-            string unpacked = Path.Combine(tmp, "getem");
-            Engine.SafeExtract(zip, unpacked, null);
-            File.Delete(zip);
-            Engine.CopyDirPublic(unpacked, targetDir);
+            if (!Installed) return null;
+            return PrepareUpdate(Paths.GetemDir, Paths.GetemPackage, Paths.GetemPackageVersion, log);
+        }
 
-            if (!useUserDownloads) return;
-            string settings = Path.Combine(targetDir, ".cache", "settings.json");
-            if (File.Exists(settings)) return;
-            Directory.CreateDirectory(Path.GetDirectoryName(settings));
+        /// <summary>Same, for any folders (used by the tests).</summary>
+        public static PendingUpdate PrepareUpdate(string target, string package, string versionFile, Action<string> log)
+        {
+            string version = File.ReadAllText(versionFile).Trim();
+            string stamp = Path.Combine(target, VersionStampName);
+            bool ready = File.Exists(Path.Combine(target, "getem", "app.py")) &&
+                         File.Exists(Path.Combine(target, "python", "pythonw.exe")) &&
+                         File.Exists(stamp) && File.ReadAllText(stamp).Trim() == version;
+            if (ready) return null;
+            Directory.CreateDirectory(target);
+            FileStream lockFile;
+            try
+            {
+                lockFile = new FileStream(Path.Combine(target, UpdateLockName), FileMode.Create, FileAccess.Write,
+                                          FileShare.None, 1, FileOptions.DeleteOnClose);
+            }
+            catch (IOException)
+            {
+                log("Getem is already being updated by another Icewolf start");
+                return null;
+            }
+            return new PendingUpdate(target, package, version, lockFile, log);
+        }
+
+        internal sealed class PendingUpdate : IDisposable
+        {
+            private readonly string target, package, version;
+            private readonly FileStream lockFile;
+            private readonly Action<string> log;
+
+            public PendingUpdate(string target, string package, string version, FileStream lockFile, Action<string> log)
+            {
+                this.target = target; this.package = package; this.version = version; this.lockFile = lockFile; this.log = log;
+            }
+
+            public void Dispose() { lockFile.Dispose(); }
+
+            /// <summary>Unpacks Getem into a side folder, then swaps only the program parts. If Getem is
+            /// running (files in use), nothing changes and the update follows on the next start.</summary>
+            public void Run()
+            {
+                // leftovers of an interrupted earlier update
+                foreach (string d in Directory.GetDirectories(target, ".new-*")) Engine.DeleteDir(d);
+                foreach (string d in Directory.GetDirectories(target, ".old-*")) Engine.DeleteDir(d);
+
+                string id = Guid.NewGuid().ToString("N").Substring(0, 8);
+                string staging = Path.Combine(target, ".new-" + id);
+                string old = Path.Combine(target, ".old-" + id);
+                log("Unpacking Getem " + version + " into " + target);
+                try
+                {
+                    Engine.SafeExtract(package, staging, null);
+                    if (!File.Exists(Path.Combine(staging, "getem", "app.py")) ||
+                        !File.Exists(Path.Combine(staging, "python", "pythonw.exe")))
+                        throw new SetupException("Getem's package is incomplete. Please reinstall Icewolf.");
+
+                    var moved = new List<string>();
+                    Directory.CreateDirectory(old);
+                    try
+                    {
+                        foreach (string part in ProgramParts)
+                            if (MoveEntry(Path.Combine(target, part), Path.Combine(old, part))) moved.Add(part);
+                    }
+                    catch (Exception ex)
+                    {
+                        if (!(ex is IOException) && !(ex is UnauthorizedAccessException)) throw;
+                        // Getem is running (its files are in use): put everything back, try again next start
+                        foreach (string part in moved) MoveEntry(Path.Combine(old, part), Path.Combine(target, part));
+                        log("Getem is running - its update follows on the next Icewolf start (" + ex.Message + ")");
+                        return;
+                    }
+                    foreach (string part in ProgramParts)
+                        MoveEntry(Path.Combine(staging, part), Path.Combine(target, part));
+
+                    if (Directory.Exists(Path.Combine(target, ".venv")) || File.Exists(Path.Combine(target, "app.py")))
+                    {
+                        log("Removing the program files of the previous Getem (its Python environment)");
+                        foreach (string part in LegacyParts)
+                        {
+                            string p = Path.Combine(target, part);
+                            if (Directory.Exists(p)) Engine.DeleteDir(p); else Engine.TryDeleteFile(p);
+                        }
+                    }
+                    WriteDefaultSettings(target);
+                    File.WriteAllText(Path.Combine(target, VersionStampName), version);
+                    log("Getem " + version + " ready: " + target);
+                }
+                finally
+                {
+                    Engine.DeleteDir(staging);
+                    Engine.DeleteDir(old);
+                }
+            }
+        }
+
+        /// <summary>Moves a file or folder; false when there is nothing to move.</summary>
+        private static bool MoveEntry(string from, string to)
+        {
+            if (Directory.Exists(from)) { Directory.Move(from, to); return true; }
+            if (File.Exists(from)) { File.Move(from, to); return true; }
+            return false;
+        }
+
+        /// <summary>A fresh Getem saves downloads to "Downloads\Getem" (Getem's own default is a folder
+        /// inside its program folder). Settings of an earlier Getem (.cache\settings.json) are taken over
+        /// by Getem itself.</summary>
+        private static void WriteDefaultSettings(string target)
+        {
+            string config = Path.Combine(target, "config.json");
+            if (File.Exists(config) || File.Exists(Path.Combine(target, ".cache", "settings.json"))) return;
             var cfg = new Dictionary<string, object>();
             cfg["folder"] = Path.Combine(DownloadsFolder(), "Getem");
-            File.WriteAllText(settings, new JavaScriptSerializer().Serialize(cfg), new UTF8Encoding(false));
+            File.WriteAllText(config, new JavaScriptSerializer().Serialize(cfg), new UTF8Encoding(false));
         }
 
         /// <summary>Removes the native messaging registration of Icewolf versions before 1.3.</summary>
@@ -2074,38 +2207,56 @@ namespace Icewolf.Setup
     internal static class UserLauncher
     {
         private static readonly string[] LayerResources =
-            { "user.js", "userChrome.css", "userContent.css", "icewolf.ico", "getem.zip" };
+            { "user.js", "userChrome.css", "userContent.css", "icewolf.ico" };
 
         public static int Run(string[] args)
         {
             try { EnsureUserSetup(); }
             catch (Exception ex) { Log("Profile setup FAILED: " + ex.GetType().Name + ": " + ex.Message); }
 
-            if (Program.HasArg(args, "/getem"))
+            // Getem Edition: is this user's Getem folder up to date? If not, the update lock is taken now
+            // (GetemHost.exe waits for it) and the slow unpacking runs after the browser has started.
+            Getem.PendingUpdate getemUpdate = null;
+            try { getemUpdate = Getem.PrepareUpdate(Log); }
+            catch (Exception ex) { Log("Getem check FAILED: " + ex.GetType().Name + ": " + ex.Message); }
+
+            try
             {
-                // Start menu "Getem": Getem in its own window
-                string host = Path.Combine(Paths.GetemHostDir, "GetemHost.exe");
-                if (!File.Exists(host)) return 1;
-                var gp = new ProcessStartInfo(host, "/start");
-                gp.UseShellExecute = false;
-                gp.WorkingDirectory = Paths.GetemHostDir;
-                Process.Start(gp).Dispose();
+                if (Program.HasArg(args, "/getem"))
+                {
+                    // Start menu "Getem": Getem in its own window (GetemHost waits until the update is done)
+                    string host = Path.Combine(Paths.GetemHostDir, "GetemHost.exe");
+                    if (!File.Exists(host)) return 1;
+                    var gp = new ProcessStartInfo(host, "/start");
+                    gp.UseShellExecute = false;
+                    gp.WorkingDirectory = Paths.GetemHostDir;
+                    Process.Start(gp).Dispose();
+                    return 0;
+                }
+
+                string exe = Paths.BrowserExe;
+                if (!File.Exists(exe))
+                {
+                    MessageBox.Show("Icewolf's browser engine was not found - it may be updating right now.\n\n" +
+                                    "Please try again in a minute. If this keeps happening, reinstall Icewolf.",
+                                    "Icewolf", MessageBoxButton.OK, MessageBoxImage.Error);
+                    return 1;
+                }
+                var psi = new ProcessStartInfo(exe, Engine.BrowserCommandLine(Paths.ProfileDir, args));
+                psi.UseShellExecute = false;
+                psi.WorkingDirectory = Paths.EngineDir;
+                Process.Start(psi).Dispose();
                 return 0;
             }
-
-            string exe = Paths.BrowserExe;
-            if (!File.Exists(exe))
+            finally
             {
-                MessageBox.Show("Icewolf's browser engine was not found - it may be updating right now.\n\n" +
-                                "Please try again in a minute. If this keeps happening, reinstall Icewolf.",
-                                "Icewolf", MessageBoxButton.OK, MessageBoxImage.Error);
-                return 1;
+                if (getemUpdate != null)
+                {
+                    try { getemUpdate.Run(); }
+                    catch (Exception ex) { Log("Getem update FAILED: " + ex.GetType().Name + ": " + ex.Message); }
+                    finally { getemUpdate.Dispose(); }
+                }
             }
-            var psi = new ProcessStartInfo(exe, Engine.BrowserCommandLine(Paths.ProfileDir, args));
-            psi.UseShellExecute = false;
-            psi.WorkingDirectory = Paths.EngineDir;
-            Process.Start(psi).Dispose();
-            return 0;
         }
 
         /// <summary>Writes this user's Icewolf profile files if they are missing or from another Icewolf version.</summary>
@@ -2121,8 +2272,7 @@ namespace Icewolf.Setup
             try { changed = !File.Exists(stampFile) || File.ReadAllText(stampFile).Trim() != stamp; } catch { }
             bool missing = !File.Exists(Path.Combine(prof, "user.js")) ||
                            !File.Exists(Path.Combine(chrome, "userChrome.css")) ||
-                           !File.Exists(Path.Combine(chrome, "userContent.css")) ||
-                           (Getem.Bundled && !File.Exists(Path.Combine(Paths.GetemDir, "app.py")));
+                           !File.Exists(Path.Combine(chrome, "userContent.css"));
             if (!changed && !missing) return;
 
             bool owner;
@@ -2149,18 +2299,6 @@ namespace Icewolf.Setup
                         Engine.TryDeleteFile(Path.Combine(prof, "librewolf.overrides.cfg"));   // never read (Icewolf <= 1.6)
                         Engine.DeleteDir(Path.Combine(prof, "startupCache"));
                         Engine.RemoveLegacyOverrides();
-                    }
-
-                    if (Getem.Bundled)
-                    {
-                        string tmp = Path.Combine(Path.GetTempPath(), "Icewolf-getem-" + Guid.NewGuid().ToString("N"));
-                        try
-                        {
-                            Directory.CreateDirectory(tmp);
-                            Getem.InstallFiles(tmp, Paths.GetemDir, true);
-                            Log("Getem program files updated: " + Paths.GetemDir);
-                        }
-                        finally { Engine.DeleteDir(tmp); }
                     }
 
                     File.WriteAllText(stampFile, stamp);
