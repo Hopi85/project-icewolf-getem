@@ -87,6 +87,19 @@ if ($actual -ne $expected) {
 }
 Step 'Checksum OK'
 
+# LibreWolf's OpenPGP signature over the whole package - the same code as in the updater. It covers what
+# Windows signatures don't: omni.ja (the browser's own program code) and librewolf.cfg.
+$sig = Join-Path $Build 'engine.zip.sig'
+Invoke-WebRequest -Uri ($DownloadBase + "$Version/$file.sig") -OutFile $sig -UseBasicParsing
+Add-Type -Path (Join-Path $Root 'setup\OpenPgp.cs') -ReferencedAssemblies 'System.Numerics.dll', 'System.Core.dll'
+$keys = @([IO.File]::ReadAllText((Join-Path $Root 'setup\librewolf-signing-key.asc')))
+try {   # new subkeys and revocations; only what the pinned primary key signed is accepted
+    $keys += [string](Invoke-RestMethod -Uri ('https://keys.openpgp.org/vks/v1/by-fingerprint/' + [Icewolf.Setup.OpenPgp]::LibreWolfPrimaryKey) -UseBasicParsing)
+} catch { Write-Host "[build] Note: LibreWolf's key could not be refreshed - using the built-in copy." -ForegroundColor Yellow }
+try { $signer = [Icewolf.Setup.OpenPgp]::VerifyDetached($zip, [IO.File]::ReadAllBytes($sig), [Icewolf.Setup.OpenPgp]::LibreWolfPrimaryKey, [string[]]$keys) }
+catch { Remove-Item -LiteralPath $zip -Force; Fail "LibreWolf's signature check failed - download deleted. $($_.Exception.InnerException.Message)" }
+Step "LibreWolf's OpenPGP signature OK (key $signer)"
+
 # ------------------------------------------------------------ digital signatures
 Step 'Verifying digital signatures of every program file...'
 Add-Type -AssemblyName System.IO.Compression
@@ -96,12 +109,13 @@ $check = Join-Path $Build 'verify'
 $exe = Get-ChildItem -LiteralPath $check -Recurse -Filter 'librewolf.exe' | Select-Object -First 1
 if (-not $exe) { Fail 'librewolf.exe not found in the LibreWolf package.' }
 $pkg = $exe.Directory.FullName
+$iniVersion = (Select-String -LiteralPath (Join-Path $pkg 'application.ini') -Pattern '^Version=(.+)$' | Select-Object -First 1).Matches[0].Groups[1].Value.Trim()
+if ($iniVersion -ne ($Version -split '-')[0]) { Fail "The package contains version $iniVersion instead of $Version." }
 
 # Same rules as Authenticode.VerifyPackage in setup\IcewolfSetup.cs (installer + updater):
 #  - every .exe/.dll must be validly signed by LibreWolf's publisher (exact O=/CN= match),
 #  - Microsoft's runtime files (C/C++, Windows App SDK) may be signed by Microsoft instead,
 #  - only the names in $UnsignedAllowed may be unsigned (keep in sync with UnsignedAllowed in the C# file).
-# The checksum file comes from the same server as the package, so the signatures are the real protection.
 $UnsignedAllowed = @()
 function Test-Subject([string]$subject, [string]$org) {
     $e = [regex]::Escape($org)
@@ -128,7 +142,7 @@ Step "Main program files signed by: $subject"
 
 # ------------------------------------------------------------ assets + version info
 $cfg = Join-Path $Root 'icewolf\config'
-foreach ($f in 'policies.json', 'user.js', 'userChrome.css', 'userContent.css', 'librewolf.overrides.cfg') {
+foreach ($f in 'policies.json', 'defaults.cfg', 'userChrome.css', 'userContent.css', 'librewolf.overrides.cfg') {
     Copy-Item -LiteralPath (Join-Path $cfg $f) -Destination (Join-Path $Build $f)
 }
 Copy-Item -LiteralPath (Join-Path $Root 'setup\assets\icewolf.ico') -Destination (Join-Path $Build 'icewolf.ico')
@@ -276,7 +290,7 @@ try {
         '/win32icon:build\icewolf.ico',
         "/lib:$wpf",
         '/r:System.dll', '/r:System.Core.dll', '/r:System.Xaml.dll',
-        '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', '/r:System.Web.Extensions.dll',
+        '/r:System.IO.Compression.dll', '/r:System.IO.Compression.FileSystem.dll', '/r:System.Web.Extensions.dll', '/r:System.Numerics.dll',
         '/r:WindowsBase.dll', '/r:PresentationCore.dll', '/r:PresentationFramework.dll',
         '/resource:build\icewolf.ico,icewolf.ico',
         '/resource:build\side.png,side.png',
@@ -284,6 +298,8 @@ try {
         '/resource:setup\assets\logo.svg,logo.svg',
         '/resource:setup\assets\wordmark.svg,wordmark.svg',
         '/resource:setup\icewolf-core.js,icewolf-core.js',
+        '/resource:setup\librewolf-signing-key.asc,librewolf-signing-key.asc',
+        '/resource:build\defaults.cfg,defaults.cfg',
         '/resource:build\librewolf.overrides.cfg,librewolf.overrides.cfg'   # written into the engine config by every program
     )
     if ($WithGetem) {
@@ -291,7 +307,7 @@ try {
     }
     $common   = $base + @('/win32manifest:setup\app.manifest')
     $portable = $base + @('/win32manifest:setup\portable.manifest', '/define:PORTABLE')
-    $sources = @('setup\IcewolfSetup.cs', 'build\Version.cs')
+    $sources = @('setup\IcewolfSetup.cs', 'setup\OpenPgp.cs', 'build\Version.cs')
 
     Step 'Compiling uninstaller / updater...'
     & $csc @common '/out:build\Icewolf-Uninstall.exe' @sources | ForEach-Object { Write-Host $_ }
@@ -307,7 +323,6 @@ try {
     # Installed version: Icewolf.exe in Program Files, started unelevated by the shortcuts. It sets up
     # each user's profile (and Getem's program files) itself - the setup no longer writes user folders.
     $layerRes = @(
-        '/resource:build\user.js,user.js',
         '/resource:build\userChrome.css,userChrome.css',
         '/resource:build\userContent.css,userContent.css'
     )
@@ -354,7 +369,6 @@ New-Item -ItemType Directory -Path $icons -Force | Out-Null
 Copy-Item -LiteralPath $pkg -Destination (Join-Path $pd 'engine') -Recurse
 Copy-Item -LiteralPath (Join-Path $Build 'Icewolf.exe')            -Destination $pd
 Copy-Item -LiteralPath (Join-Path $Build 'policies.json')          -Destination (Join-Path $pd 'icewolf-policies.json')
-Copy-Item -LiteralPath (Join-Path $Build 'user.js')                -Destination $prof
 # (Icewolf's locked settings go into the engine's librewolf.cfg via /brand-engine - a copy in the
 #  profile folder was never read by the engine.)
 Copy-Item -LiteralPath (Join-Path $Build 'userChrome.css')         -Destination (Join-Path $prof 'chrome')
@@ -362,6 +376,7 @@ Copy-Item -LiteralPath (Join-Path $Build 'userContent.css')        -Destination 
 Copy-Item -LiteralPath (Join-Path $Build 'icewolf.ico')            -Destination (Join-Path $icons 'main-window.ico')
 Copy-Item -LiteralPath (Join-Path $Build 'icewolf.ico')            -Destination (Join-Path $icons 'default.ico')
 Set-Content -LiteralPath (Join-Path $pd 'engine-version.txt') -Value $Version -Encoding ASCII
+Set-Content -LiteralPath (Join-Path $pd 'engine\icewolf-engine-version.txt') -Value $Version -Encoding ASCII
 Copy-Item -LiteralPath (Join-Path $Root 'setup\README-Portable.txt') -Destination $pd
 
 Step 'Branding the portable engine (program icon, program name, interface texts)...'

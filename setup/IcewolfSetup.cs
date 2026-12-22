@@ -183,6 +183,7 @@ namespace Icewolf.Setup
         public static string UpdaterExe     { get { return Path.Combine(InstallDir, "Icewolf-Updater.exe"); } }
         public static string PolicyAddons   { get { return Path.Combine(InstallDir, "icewolf-policies.json"); } }
         public static string UpdateLog      { get { return Path.Combine(InstallDir, "update-log.txt"); } }
+        public static string UpdateStatus   { get { return Path.Combine(InstallDir, Updater.StatusName); } }
         public static string UpdateLock     { get { return Path.Combine(InstallDir, "updater.lock"); } }
         /// <summary>Unelevated per-user launcher (Start menu / desktop / taskbar shortcuts point here).</summary>
         public static string LauncherExe    { get { return Path.Combine(InstallDir, "Icewolf.exe"); } }
@@ -424,8 +425,9 @@ namespace Icewolf.Setup
         ///  - exceptions: Microsoft's C/C++ runtime files signed by Microsoft, and the few libraries in
         ///    UnsignedAllowed that LibreWolf ships unsigned;
         ///  - no file may have a broken (tampered) signature.
-        /// The checksum file comes from the same server as the package, so these signature checks are
-        /// what protects against a tampered download.
+        /// This does not cover omni.ja (the browser's own program code), librewolf.cfg and other data files:
+        /// they carry no Windows signature. Downloads are therefore also checked as a whole against
+        /// LibreWolf's OpenPGP signature (Updater.VerifySignature; in build.ps1 for the embedded engine).
         /// </summary>
         public static void VerifyPackage(string dir)
         {
@@ -487,6 +489,7 @@ namespace Icewolf.Setup
             if (BrowserRunning())
                 throw new SetupException("Icewolf is running. Please close it and try again.");
 
+            StopUpdater();
             string tmp = Paths.CreatePrivateTempDir();
             try
             {
@@ -509,12 +512,13 @@ namespace Icewolf.Setup
                 // 3. put the engine in place
                 progress(0.62, "Installing browser engine...");
                 Directory.CreateDirectory(Paths.InstallDir);
-                // Icewolf's policies are merged into the verified package BEFORE it replaces the
-                // installed engine, so a policy problem can never leave an engine without them.
+                // The new engine gets Icewolf's policies, settings and branding and is checked BEFORE it
+                // replaces the installed one, so a problem can never leave a half-finished browser.
                 Res.Extract("policies.json", Paths.PolicyAddons);
                 MergePolicies(package, Paths.PolicyAddons);
-                ReplaceEngine(package);
-                Rebrand.Apply(Paths.EngineDir);
+                StageEngine(package, BuildInfo.EngineVersion, Paths.EngineDir, Paths.PolicyAddons);
+                SwapEngine(Paths.EngineDir);
+                TryDeleteFile(Paths.UpdateStatus);
 
                 // 4. Icewolf layer in Program Files
                 progress(0.78, "Applying privacy and security settings...");
@@ -581,7 +585,11 @@ namespace Icewolf.Setup
                     k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                     k.SetValue("EstimatedSize", DirSizeKb(Paths.InstallDir), RegistryValueKind.DWord);
                 }
+                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                    DefaultBrowser.Register(hklm, Paths.LauncherExe, Paths.IconFile);
                 CreateUpdateTask(tmp);
+                // First check right away: the engine inside this setup may be weeks old.
+                RunHidden(SchTasks(), "/Run /TN \"" + Paths.UpdateTaskName + "\"");
 
                 progress(1.0, "Done");
             }
@@ -598,6 +606,7 @@ namespace Icewolf.Setup
                 throw new SetupException("Icewolf is running. Please close it and try again.");
 
             progress(0.10, "Removing automatic updates...");
+            StopUpdater();
             RunHidden(SchTasks(), "/Delete /TN \"" + Paths.UpdateTaskName + "\" /F");
 
             progress(0.30, "Removing shortcuts...");
@@ -614,7 +623,10 @@ namespace Icewolf.Setup
                 DeleteDir(dir);
 
             using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            {
                 hklm.DeleteSubKeyTree(Paths.UninstallKey, false);
+                DefaultBrowser.Unregister(hklm);
+            }
 
             RemoveLegacyOverrides();
             TryDeleteFile(Paths.GetemLnk);
@@ -674,33 +686,129 @@ namespace Icewolf.Setup
             throw new SetupException("librewolf.exe not found in browser package.");
         }
 
-        /// <summary>
-        /// Swaps in a verified engine folder. The files are copied (not moved) so they get the
-        /// normal Program Files permissions; the old engine is kept until the new one is complete.
-        /// </summary>
-        public static void ReplaceEngine(string newEngine) { ReplaceEngine(newEngine, Paths.EngineDir); }
+        /// <summary>Inside every engine Icewolf prepared: its version, written last (= the folder is complete).</summary>
+        public const string VersionMarker = "icewolf-engine-version.txt";
 
-        public static void ReplaceEngine(string newEngine, string engineDir)
+        /// <summary>A finished new engine waiting to be swapped in (next to the engine folder).</summary>
+        public static string ReadyDir(string engineDir) { return engineDir + ".ready"; }
+
+        /// <summary>Version of an engine folder that Icewolf completed, or null.</summary>
+        public static string MarkedVersion(string dir)
         {
-            string engine = engineDir;
-            string suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
-            string staged = engine + ".new-" + suffix;
-            string old = engine + ".old-" + suffix;
-
-            CopyDir(newEngine, staged);
-            bool hadOld = Directory.Exists(engine);
             try
             {
-                if (hadOld) Directory.Move(engine, old);
-                Directory.Move(staged, engine);
+                string f = Path.Combine(dir, VersionMarker);
+                string v = File.Exists(f) ? File.ReadAllText(f).Trim() : null;
+                return Updater.IsVersion(v) && File.Exists(Path.Combine(dir, Rebrand.BrandedExeName)) ? v : null;
+            }
+            catch { return null; }
+        }
+
+        /// <summary>
+        /// Prepares a verified package next to the installed engine: copies it (not moved, so it gets the
+        /// normal Program Files permissions), adds Icewolf's settings and branding and checks the result.
+        /// The installed engine is not touched, so this also works while the browser is open.
+        /// </summary>
+        public static void StageEngine(string package, string version, string engineDir, string addonsFile)
+        {
+            string ready = ReadyDir(engineDir);
+            string partial = engineDir + ".new-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            try
+            {
+                DeleteDir(ready);
+                if (Directory.Exists(ready)) throw new SetupException("An older prepared update could not be removed.");
+                CopyDir(package, partial);
+                Rebrand.Apply(partial);
+                Rebrand.VerifyApplied(partial, addonsFile);
+                File.WriteAllText(Path.Combine(partial, VersionMarker), version, new UTF8Encoding(false));
+                MoveDir(partial, ready);
             }
             catch
             {
-                if (hadOld && !Directory.Exists(engine) && Directory.Exists(old)) Directory.Move(old, engine);   // roll back
-                DeleteDir(staged);
+                DeleteDir(partial);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Puts the prepared engine in place: two folder renames, a moment's work. If the second one fails,
+        /// the old engine is put back. Windows refuses the rename while the browser is running.
+        /// </summary>
+        public static void SwapEngine(string engineDir)
+        {
+            string ready = ReadyDir(engineDir);
+            if (MarkedVersion(ready) == null) throw new SetupException("The prepared engine is incomplete.");
+            string old = engineDir + ".old-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            bool hadOld = Directory.Exists(engineDir);
+            if (hadOld) MoveDir(engineDir, old);
+            try { MoveDir(ready, engineDir); }
+            catch
+            {
+                if (hadOld && !Directory.Exists(engineDir)) MoveDir(old, engineDir);   // roll back
                 throw;
             }
             if (hadOld) DeleteDir(old);
+        }
+
+        /// <summary>Renames a folder; retries for a few seconds, because virus scanners briefly lock new files.</summary>
+        private static void MoveDir(string from, string to)
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { Directory.Move(from, to); return; }
+                catch (Exception ex)
+                {
+                    if (attempt >= 9 || !(ex is IOException || ex is UnauthorizedAccessException)) throw;
+                    Thread.Sleep(500);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Cleans up after an update that was cut off (power loss, crash). If the engine itself is missing,
+        /// the prepared or the previous one is put back. Returns false if there is still no usable engine.
+        /// </summary>
+        public static bool Recover(string engineDir, Action<string> log)
+        {
+            string parent = Path.GetDirectoryName(engineDir), name = Path.GetFileName(engineDir);
+            string exe = Path.Combine(engineDir, Rebrand.BrandedExeName);
+            if (!File.Exists(exe) && !BrowserRunning(engineDir))
+            {
+                if (MarkedVersion(ReadyDir(engineDir)) != null)
+                {
+                    log("The browser engine is missing or damaged - using the prepared one.");
+                    SwapEngine(engineDir);
+                }
+                else
+                    foreach (string old in Directory.GetDirectories(parent, name + ".old-*"))
+                    {
+                        if (!File.Exists(Path.Combine(old, Rebrand.BrandedExeName))) continue;
+                        log("The browser engine is missing or damaged - putting the previous one back.");
+                        DeleteDir(engineDir);
+                        MoveDir(old, engineDir);
+                        break;
+                    }
+            }
+            bool ok = File.Exists(exe);
+            if (ok)
+                foreach (string pattern in new string[] { name + ".old-*", name + ".new-*" })
+                    foreach (string left in Directory.GetDirectories(parent, pattern)) DeleteDir(left);
+            return ok;
+        }
+
+        /// <summary>
+        /// Stops a running updater before the setup or uninstaller changes the same files. (It may be
+        /// waiting for the browser to close; its prepared update is replaced by the setup anyway.)
+        /// </summary>
+        private static void StopUpdater()
+        {
+            RunHidden(SchTasks(), "/End /TN \"" + Paths.UpdateTaskName + "\"");
+            for (int i = 0; i < 20 && File.Exists(Paths.UpdateLock); i++)
+            {
+                try { using (new FileStream(Paths.UpdateLock, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) return; }
+                catch (IOException) { Thread.Sleep(500); }
+                catch (UnauthorizedAccessException) { return; }
+            }
         }
 
         /// <summary>Adds Icewolf's policies to LibreWolf's own policies.json (re-done after every update).</summary>
@@ -917,16 +1025,29 @@ namespace Icewolf.Setup
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe");
         }
 
-        /// <summary>Scheduled task: runs the updater as SYSTEM 3 minutes after login and every 4 hours.</summary>
+        /// <summary>
+        /// Administrators and SYSTEM: full control. The signed-in user: read and start only, for the browser's
+        /// "Check for updates" button. The task always runs the same program with the same argument and
+        /// verifies everything itself, so being able to start it gives no further rights.
+        /// </summary>
+        internal const string TaskRights = "D:(A;;FA;;;BA)(A;;FA;;;SY)(A;;GRGX;;;IU)";
+
+        /// <summary>
+        /// Scheduled task: runs the updater as SYSTEM at boot, shortly after login and every 4 hours. At boot a
+        /// prepared update is installed before anyone can open the browser. The updater may wait up to
+        /// 3 h 45 min for the browser to close, hence the 5 hour limit; a second start is ignored meanwhile.
+        /// </summary>
         private static void CreateUpdateTask(string tmp)
         {
             string start = DateTime.Now.AddMinutes(10).ToString("yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture);
             string xml =
                 "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                 "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
-                "  <RegistrationInfo><Description>Keeps the Icewolf browser engine up to date with security fixes.</Description></RegistrationInfo>\r\n" +
+                "  <RegistrationInfo><Description>Keeps the Icewolf browser engine up to date with security fixes.</Description>" +
+                "<SecurityDescriptor>" + TaskRights + "</SecurityDescriptor></RegistrationInfo>\r\n" +
                 "  <Triggers>\r\n" +
-                "    <LogonTrigger><Enabled>true</Enabled><Delay>PT3M</Delay></LogonTrigger>\r\n" +
+                "    <BootTrigger><Enabled>true</Enabled></BootTrigger>\r\n" +
+                "    <LogonTrigger><Enabled>true</Enabled><Delay>PT1M</Delay></LogonTrigger>\r\n" +
                 "    <TimeTrigger><StartBoundary>" + start + "</StartBoundary><Enabled>true</Enabled>\r\n" +
                 "      <Repetition><Interval>PT4H</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition></TimeTrigger>\r\n" +
                 "  </Triggers>\r\n" +
@@ -936,8 +1057,8 @@ namespace Icewolf.Setup
                 "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
                 "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
                 "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
-                "    <RunOnlyIfNetworkAvailable>true</RunOnlyIfNetworkAvailable>\r\n" +
-                "    <ExecutionTimeLimit>PT1H</ExecutionTimeLimit>\r\n" +
+                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                "    <ExecutionTimeLimit>PT5H</ExecutionTimeLimit>\r\n" +
                 "    <Priority>7</Priority>\r\n" +
                 "  </Settings>\r\n" +
                 "  <Actions Context=\"Author\"><Exec><Command>" + System.Security.SecurityElement.Escape(Paths.UpdaterExe) +
@@ -945,6 +1066,9 @@ namespace Icewolf.Setup
                 "</Task>\r\n";
             string xmlFile = Path.Combine(tmp, "task.xml");
             File.WriteAllText(xmlFile, xml, Encoding.Unicode);
+            // Windows keeps the old permissions when a task is overwritten (/F), so the task of an earlier
+            // version is deleted first. Otherwise the "Check for updates" button would not be allowed to start it.
+            RunHidden(SchTasks(), "/Delete /TN \"" + Paths.UpdateTaskName + "\" /F");
             int code = RunHidden(SchTasks(), "/Create /TN \"" + Paths.UpdateTaskName + "\" /XML \"" + xmlFile + "\" /F");
             if (code != 0)
                 throw new SetupException(string.Format("Automatic updates could not be enabled (code {0}).", code));
@@ -1091,9 +1215,11 @@ namespace Icewolf.Setup
 
     // ------------------------------------------------------------------ silent background updater
     /// <summary>
-    /// Runs as SYSTEM from the scheduled task. Checks LibreWolf's official release feed,
-    /// downloads a newer engine package, verifies checksum + signatures, swaps it in and
-    /// re-applies the Icewolf policies. Never runs while the browser is open.
+    /// Runs as SYSTEM from the scheduled task. Checks LibreWolf's official release feed, downloads a newer
+    /// engine package, verifies it (checksum, LibreWolf's OpenPGP signature over the whole package, version,
+    /// Windows signatures) and prepares it completely next to the installed one - also while the browser is
+    /// open. It is swapped in as soon as the browser is closed. The state is written to update-status.json;
+    /// the browser reads it and tells the user when an update is waiting or updates keep failing.
     /// </summary>
     internal static class Updater
     {
@@ -1139,52 +1265,145 @@ namespace Icewolf.Setup
 
         private static int Check()
         {
-            if (!File.Exists(Paths.BrowserExe) || !File.Exists(Paths.PolicyAddons)) { Log("Icewolf is not installed - nothing to do."); return 0; }
-
-            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-
-            string installed = InstalledVersion();
-            string latest = LatestVersion();
-            if (CompareVersions(latest, installed) <= 0) { Log("Up to date (" + installed + ")."); return 0; }
-            if (Engine.BrowserRunning()) { Log("Update " + latest + " available - waiting until Icewolf is closed."); return 0; }
-
-            Log("Updating engine " + installed + " -> " + latest);
-            string tmp = Paths.CreatePrivateTempDir();
+            if (!File.Exists(Paths.PolicyAddons)) { Log("Icewolf is not installed - nothing to do."); return 0; }
             try
             {
-                if (!DownloadVerifyReplace(latest, Paths.EngineDir, Paths.PolicyAddons, tmp, Log)) return 0;
-                using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                using (RegistryKey k = hklm.OpenSubKey(Paths.UninstallKey, true))
-                {
-                    if (k != null)
-                    {
-                        k.SetValue("EngineVersion", latest);
-                        k.SetValue("DisplayVersion", latest);
-                    }
-                }
-                Log("Update to " + latest + " installed and verified.");
+                RunUpdate(Paths.EngineDir, Paths.PolicyAddons, InstalledVersion, LatestVersionWithRetry,
+                          Paths.CreatePrivateTempDir, SetInstalledVersion, TimeSpan.FromMinutes(225), Log);
                 return 0;
             }
-            finally
+            catch (Exception ex)
             {
-                Engine.DeleteDir(tmp);
+                WriteStatus(Paths.EngineDir, null, null, ex.Message);
+                throw;
             }
         }
 
+        /// <summary>One complete update run. Everything outside the engine folder is passed in, so it can be tested.</summary>
+        internal static void RunUpdate(string engineDir, string addonsFile, Func<string> installedVersion, Func<string> latestVersion,
+                                       Func<string> tempDir, Action<string> setInstalled, TimeSpan maxWait, Action<string> log)
+        {
+            bool usable = Engine.Recover(engineDir, log);
+            string installed = usable ? (Engine.MarkedVersion(engineDir) ?? installedVersion()) : "0";
+            if (!usable) log("The browser engine is missing - downloading it again.");
+
+            // 1. An update prepared earlier: install it first (works without a network, e.g. at boot).
+            string ready = Engine.MarkedVersion(Engine.ReadyDir(engineDir));
+            if (ready != null && CompareVersions(ready, installed) <= 0) { Engine.DeleteDir(Engine.ReadyDir(engineDir)); ready = null; }
+            if (ready != null && !Engine.BrowserRunning(engineDir)) { InstallReady(engineDir, ready, setInstalled, log); installed = ready; ready = null; }
+
+            // 2. Anything newer? Prepare it, whether or not the browser is open.
+            string latest = latestVersion();
+            if (CompareVersions(latest, installed) <= 0)
+            {
+                log("Up to date (" + installed + ").");
+                WriteStatus(engineDir, "", latest, "");
+                return;
+            }
+            if (ready == null || CompareVersions(latest, ready) > 0)
+            {
+                log("Preparing update " + installed + " -> " + latest);
+                WriteStatus(engineDir, null, null, null, latest);
+                string tmp = tempDir();
+                try { DownloadVerifyPrepare(latest, engineDir, addonsFile, tmp, log); }
+                finally { Engine.DeleteDir(tmp); }
+                ready = latest;
+            }
+            WriteStatus(engineDir, ready, latest, "");
+
+            // 3. Swap it in once the browser is closed.
+            if (Engine.BrowserRunning(engineDir)) log("Update " + ready + " is ready - it is installed when Icewolf is closed.");
+            DateTime until = DateTime.UtcNow + maxWait;
+            while (Engine.BrowserRunning(engineDir))
+            {
+                if (DateTime.UtcNow > until) { log("Icewolf is still open - trying again at the next check."); return; }
+                Thread.Sleep(2000);
+            }
+            InstallReady(engineDir, ready, setInstalled, log);
+        }
+
+        private static void InstallReady(string engineDir, string version, Action<string> setInstalled, Action<string> log)
+        {
+            Engine.SwapEngine(engineDir);
+            setInstalled(version);
+            WriteStatus(engineDir, "", version, "");
+            log("Update to " + version + " installed and verified.");
+        }
+
+        private static void SetInstalledVersion(string version)
+        {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey k = hklm.OpenSubKey(Paths.UninstallKey, true))
+            {
+                if (k == null) return;
+                k.SetValue("EngineVersion", version);
+                k.SetValue("DisplayVersion", version);
+            }
+        }
+
+        // ---------------------------------------------------------- status for the browser
+        public const string StatusName = "update-status.json";
+
         /// <summary>
-        /// Downloads LibreWolf's signed portable build of the given version, verifies the SHA256
-        /// checksum and all signatures, and swaps it in. Returns false if postponed (browser open).
+        /// ready: version waiting to be installed ("" = none, null = leave as it is); checkedVersion: set after a
+        /// successful check; error: "" = none, null = leave as it is. Contains no information about the user.
         /// </summary>
-        public static bool DownloadVerifyReplace(string version, string engineDir, string addonsFile, string tmp, Action<string> log)
+        internal static void WriteStatus(string engineDir, string ready, string checkedVersion, string error, string preparing = "")
+        {
+            try
+            {
+                string file = Path.Combine(Path.GetDirectoryName(engineDir), StatusName);
+                var ser = new JavaScriptSerializer();
+                Dictionary<string, object> d = null;
+                try { if (File.Exists(file)) d = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(file)); } catch { }
+                if (d == null) d = new Dictionary<string, object>();
+                string now = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+                if (ready != null)
+                {
+                    object before;
+                    d.TryGetValue("ready", out before);
+                    if (ready.Length == 0) d["readySince"] = "";
+                    else if (string.IsNullOrEmpty(before as string)) d["readySince"] = now;   // a newer one replacing it keeps the date
+                    d["ready"] = ready;
+                }
+                if (checkedVersion != null) d["lastCheck"] = now;
+                d["lastTry"] = now;
+                d["preparing"] = preparing;            // version being downloaded right now
+                if (error == "") d["failingSince"] = "";
+                else if (error != null)
+                {
+                    object since;
+                    if (!d.TryGetValue("failingSince", out since) || string.IsNullOrEmpty(since as string)) d["failingSince"] = now;
+                }
+                if (error != null) d["error"] = error;
+                File.WriteAllText(file, ser.Serialize(d), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        // ---------------------------------------------------------- download + verification
+        /// <summary>
+        /// Downloads LibreWolf's portable build of the given version, verifies it and prepares it as the next
+        /// engine (Engine.ReadyDir). Throws if anything is not right; the installed engine is never touched.
+        /// </summary>
+        public static void DownloadVerifyPrepare(string version, string engineDir, string addonsFile, string tmp, Action<string> log)
         {
             ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
-            string file = "librewolf-" + version + "-windows-x86_64-portable.zip";
+            string url = DownloadBase + version + "/librewolf-" + version + "-windows-x86_64-portable.zip";
             string zip = Path.Combine(tmp, "engine.zip");
             string sumFile = Path.Combine(tmp, "engine.sha256");
-            Download(DownloadBase + version + "/" + file, zip);
-            Download(DownloadBase + version + "/" + file + ".sha256sum", sumFile);
+            string sigFile = Path.Combine(tmp, "engine.sig");
+            Download(url + ".sig", sigFile);
+            Download(url + ".sha256sum", sumFile);
+            Download(url, zip);
+            VerifyAndPrepare(version, zip, sumFile, sigFile, FreshSigningKey(log), engineDir, addonsFile, tmp, log);
+        }
 
-            string expected = File.ReadAllText(sumFile).Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0].ToLowerInvariant();
+        internal static void VerifyAndPrepare(string version, string zip, string sumFile, string sigFile, string freshKey,
+                                              string engineDir, string addonsFile, string tmp, Action<string> log)
+        {
+            // 1. checksum: catches damaged downloads (it comes from the same server, so it proves nothing more)
+            string expected = File.ReadAllText(sumFile).Trim().Split(new char[] { ' ', '\t' }, 2)[0].ToLowerInvariant();
             if (!Regex.IsMatch(expected, "^[0-9a-f]{64}$")) throw new SetupException("Invalid checksum file.");
             string actual;
             using (var sha = SHA256.Create())
@@ -1192,18 +1411,56 @@ namespace Icewolf.Setup
                 actual = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
             if (actual != expected) throw new SetupException("Checksum mismatch - download rejected.");
 
+            // 2. LibreWolf's signature over the whole package, including omni.ja and librewolf.cfg
+            string signer = OpenPgp.VerifyDetached(zip, File.ReadAllBytes(sigFile), OpenPgp.LibreWolfPrimaryKey,
+                                                   new string[] { Res.Text("librewolf-signing-key.asc"), freshKey });
+            log("LibreWolf's signature is valid (key " + signer + ").");
+
             string unpacked = Path.Combine(tmp, "x");
             Engine.SafeExtract(zip, unpacked, null);
-            File.Delete(zip);
+            Engine.TryDeleteFile(zip);
             string package = Engine.FindPackageRoot(unpacked);
-            Authenticode.VerifyPackage(package);
-            // merged before the swap: if this fails, the installed engine (with its policies) stays
-            Engine.MergePolicies(package, addonsFile);
 
-            if (Engine.BrowserRunning(engineDir)) { log("Icewolf was started during download - update postponed."); return false; }
-            Engine.ReplaceEngine(package, engineDir);
-            Rebrand.Apply(engineDir);
-            return true;
+            // 3. the version that was announced? (an old package with known holes is genuinely signed, too)
+            string inside = PackageVersion(package);
+            if (inside != version.Split('-')[0])
+                throw new SetupException("The download contains version " + inside + " instead of " + version + " - rejected.");
+
+            // 4. Windows signatures of every program file, then prepare the new engine
+            Authenticode.VerifyPackage(package);
+            Engine.MergePolicies(package, addonsFile);
+            Engine.StageEngine(package, version, engineDir, addonsFile);
+        }
+
+        private static string PackageVersion(string package)
+        {
+            bool inApp = false;
+            foreach (string raw in File.ReadAllLines(Path.Combine(package, "application.ini")))
+            {
+                string line = raw.Trim();
+                if (line.StartsWith("[", StringComparison.Ordinal)) inApp = line == "[App]";
+                else if (inApp && line.StartsWith("Version=", StringComparison.Ordinal)) return line.Substring(8).Trim();
+            }
+            return "(unknown)";
+        }
+
+        /// <summary>
+        /// LibreWolf's current public key from a public key server: brings new subkeys (LibreWolf replaces them
+        /// from time to time) and revocations. The server is not trusted: OpenPgp accepts only what the pinned
+        /// primary key has signed. Without an answer, the built-in copy is used.
+        /// </summary>
+        private static string FreshSigningKey(Action<string> log)
+        {
+            try
+            {
+                using (var wc = NewClient())
+                {
+                    string key = wc.DownloadString("https://keys.openpgp.org/vks/v1/by-fingerprint/" + OpenPgp.LibreWolfPrimaryKey);
+                    if (key.IndexOf("BEGIN PGP PUBLIC KEY BLOCK", StringComparison.Ordinal) >= 0) return key;
+                }
+            }
+            catch (Exception ex) { log("Note: LibreWolf's key could not be refreshed (" + ex.Message + ") - using the built-in copy."); }
+            return null;
         }
 
         private static string InstalledVersion()
@@ -1225,8 +1482,21 @@ namespace Icewolf.Setup
             object tag;
             if (!doc.TryGetValue("tag_name", out tag) || !(tag is string)) throw new SetupException("Release feed has no version.");
             string v = (string)tag;
-            if (!Regex.IsMatch(v, @"^\d{1,4}(\.\d{1,4}){0,3}-\d{1,3}$")) throw new SetupException("Unexpected version format: " + v);
+            if (!IsVersion(v)) throw new SetupException("Unexpected version format: " + v);
             return v;
+        }
+
+        public static bool IsVersion(string v) { return v != null && Regex.IsMatch(v, @"^\d{1,4}(\.\d{1,4}){0,3}-\d{1,3}$"); }
+
+        /// <summary>Right after boot or login the network is often not up yet: tries for about 3 minutes.</summary>
+        private static string LatestVersionWithRetry()
+        {
+            for (int attempt = 0; ; attempt++)
+            {
+                try { return LatestVersion(); }
+                catch (WebException) { if (attempt >= 6) throw; }
+                Thread.Sleep(30000);
+            }
         }
 
         /// <summary>Compares versions like "161.0.1-2" numerically. Returns &gt;0 if a is newer.</summary>
@@ -1253,9 +1523,22 @@ namespace Icewolf.Setup
             return list.ToArray();
         }
 
+        /// <summary>WebClient without its endless waiting: gives up when a server stops answering.</summary>
+        private sealed class TimedClient : WebClient
+        {
+            protected override WebRequest GetWebRequest(Uri address)
+            {
+                WebRequest r = base.GetWebRequest(address);
+                r.Timeout = 60000;
+                var http = r as HttpWebRequest;
+                if (http != null) http.ReadWriteTimeout = 60000;
+                return r;
+            }
+        }
+
         private static WebClient NewClient()
         {
-            var wc = new WebClient();
+            var wc = new TimedClient();
             wc.Headers[HttpRequestHeader.UserAgent] = "Icewolf-Updater";
             return wc;
         }
@@ -1580,7 +1863,31 @@ namespace Icewolf.Setup
             Log("---- branding " + engineDir);
             CreateBrandedExe(engineDir);
             BrandInterface(engineDir);
-            try { InstallScripts(engineDir); } catch (Exception ex) { Log("Browser scripts: FAILED - " + ex.Message); }
+            // Carries Icewolf's locked settings: a failure here must stop the setup/update, not just be logged.
+            try { InstallScripts(engineDir); }
+            catch (Exception ex) { Log("Browser scripts: FAILED - " + ex.Message); throw; }
+        }
+
+        /// <summary>
+        /// Makes sure an engine really has Icewolf's locked settings and policies before it is used.
+        /// </summary>
+        public static void VerifyApplied(string engineDir, string addonsFile)
+        {
+            if (!File.Exists(Path.Combine(engineDir, BrandedExeName))) throw new SetupException("icewolf.exe was not created.");
+
+            string cfg = Path.Combine(engineDir, "librewolf.cfg");
+            if (!File.Exists(cfg)) throw new SetupException("LibreWolf's settings file (librewolf.cfg) is missing - its layout has changed.");
+            string text = File.ReadAllText(cfg);
+            int a = text.IndexOf("/* ICEWOLF-BEGIN */", StringComparison.Ordinal), b = text.IndexOf("/* ICEWOLF-END */", StringComparison.Ordinal);
+            foreach (string res in new string[] { "defaults.cfg", "librewolf.overrides.cfg" })
+                if (a < 0 || b < a || text.IndexOf(Res.Text(res).Replace("\r\n", "\n"), a, b - a, StringComparison.Ordinal) < 0)
+                    throw new SetupException("Icewolf's settings (" + res + ") are missing from the new engine.");
+
+            var ser = new JavaScriptSerializer();
+            var have = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(Path.Combine(engineDir, "distribution", "policies.json")))["policies"] as Dictionary<string, object>;
+            var want = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(addonsFile))["policies"] as Dictionary<string, object>;
+            foreach (string key in want.Keys)
+                if (have == null || !have.ContainsKey(key)) throw new SetupException("Icewolf's policy \"" + key + "\" is missing from the new engine.");
         }
 
         /// <summary>
@@ -1620,7 +1927,7 @@ namespace Icewolf.Setup
             string settings =
                 "// ---- Icewolf: no user-writable overrides file (it would run with full browser rights)\n" +
                 "lockPref(\"autoadmin.global_config_url\", \"\");\n" +
-                Res.Text("librewolf.overrides.cfg");
+                Res.Text("defaults.cfg") + "\n" + Res.Text("librewolf.overrides.cfg");     // locks last: they win
             string js = settings + "\n" + Res.Text("icewolf-core.js");
             if (getemScript != null) js += "\n" + Res.Text(getemScript);
             js = "/* ICEWOLF-BEGIN */\n" + js.Replace("\r\n", "\n") + "\n/* ICEWOLF-END */";
@@ -2031,6 +2338,7 @@ namespace Icewolf.Setup
                 try { Rebrand.SetLog(args[1]); Rebrand.InstallScripts(args[1]); return 0; } catch { return 1; }
             }
 
+            try { Engine.Recover(Engine_, Log); } catch (Exception ex) { Log("Recovery: " + ex.Message); }
             if (!File.Exists(Path.Combine(Engine_, Rebrand.BrandedExeName)) && File.Exists(Path.Combine(Engine_, "librewolf.exe")))
             {
                 try { Rebrand.Apply(Engine_); Engine.DeleteDir(Path.Combine(Profile, "startupCache")); }
@@ -2057,6 +2365,7 @@ namespace Icewolf.Setup
                 }
 
                 WaitForUpdateToFinish();
+                try { UserLauncher.RemoveOldUserJs(Profile); } catch (Exception ex) { Log("Old user.js: " + ex.Message); }
                 try { Engine.MergePolicies(Engine_, Addons); } catch (Exception ex) { Log("Policies: " + ex.Message); }
                 try { SetTaskbarId(); } catch { }
                 // Self-repair: Icewolf's browser scripts (Getem button / menu, no pin prompts) must
@@ -2143,19 +2452,21 @@ namespace Icewolf.Setup
                 File.WriteAllText(CheckFile, DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture));
                 string installed = File.Exists(VersionFile) ? File.ReadAllText(VersionFile).Trim() : "0";
                 string latest = Updater.LatestVersion();
-                if (Updater.CompareVersions(latest, installed) <= 0) { Log("Up to date (" + installed + ")."); return; }
+                if (Updater.CompareVersions(latest, installed) <= 0) { Log("Up to date (" + installed + ")."); Updater.WriteStatus(Engine_, "", latest, ""); return; }
 
                 Log("Updating engine " + installed + " -> " + latest);
                 Engine.DeleteDir(tmp);
                 Directory.CreateDirectory(tmp);
-                File.WriteAllText(LockFile, latest);
-                if (Updater.DownloadVerifyReplace(latest, Engine_, Addons, tmp, Log))
-                {
-                    File.WriteAllText(VersionFile, latest);
-                    Log("Update to " + latest + " installed and verified.");
-                }
+                if (Engine.MarkedVersion(Engine.ReadyDir(Engine_)) != latest)
+                    Updater.DownloadVerifyPrepare(latest, Engine_, Addons, tmp, Log);
+                if (Engine.BrowserRunning(Engine_)) { Log("Icewolf was started meanwhile - the update is installed after it is closed."); Engine.TryDeleteFile(CheckFile); return; }
+                File.WriteAllText(LockFile, latest);         // the launcher waits for the swap
+                Engine.SwapEngine(Engine_);
+                File.WriteAllText(VersionFile, latest);
+                Updater.WriteStatus(Engine_, "", latest, "");
+                Log("Update to " + latest + " installed and verified.");
             }
-            catch (Exception ex) { Log("ERROR: " + ex.Message); }
+            catch (Exception ex) { Log("ERROR: " + ex.Message); Updater.WriteStatus(Engine_, null, null, ex.Message); }
             finally
             {
                 Engine.DeleteDir(tmp);
@@ -2195,6 +2506,89 @@ namespace Icewolf.Setup
         }
     }
 
+    // ------------------------------------------------------------------ default browser
+    /// <summary>
+    /// Registers Icewolf with Windows as a browser, so the user can choose it under Settings > Apps >
+    /// Default apps. Nothing is changed for the user: Windows only allows the user to pick the default.
+    /// </summary>
+    internal static class DefaultBrowser
+    {
+        public const string OpenSwitch = "/open";
+        private const string Client = @"SOFTWARE\Clients\StartMenuInternet\Icewolf";
+        private const string Registered = @"SOFTWARE\RegisteredApplications";
+        private const string HtmlId = "IcewolfHTML", UrlId = "IcewolfURL";
+        private static readonly string[] FileTypes = { ".htm", ".html", ".shtml", ".xht", ".xhtml" };
+
+        [DllImport("shell32.dll")]
+        private static extern void SHChangeNotify(int eventId, uint flags, IntPtr item1, IntPtr item2);
+
+        /// <summary>root: HKEY_LOCAL_MACHINE (a test can pass another key).</summary>
+        public static void Register(RegistryKey root, string launcher, string icon)
+        {
+            string open = "\"" + launcher + "\" " + OpenSwitch + " \"%1\"";
+            foreach (string id in new string[] { HtmlId, UrlId })
+                using (RegistryKey k = root.CreateSubKey(@"SOFTWARE\Classes\" + id))
+                {
+                    k.SetValue("", id == UrlId ? "Icewolf URL" : "Icewolf HTML Document");
+                    if (id == UrlId) k.SetValue("URL Protocol", "");
+                    SetDefault(k, "DefaultIcon", icon);
+                    SetDefault(k, @"shell\open\command", open);
+                }
+            using (RegistryKey c = root.CreateSubKey(Client))
+            {
+                c.SetValue("", "Icewolf");
+                SetDefault(c, "DefaultIcon", icon);
+                SetDefault(c, @"shell\open\command", "\"" + launcher + "\"");
+                using (RegistryKey cap = c.CreateSubKey("Capabilities"))
+                {
+                    cap.SetValue("ApplicationName", "Icewolf");
+                    cap.SetValue("ApplicationDescription", "Icewolf - private web browser");
+                    cap.SetValue("ApplicationIcon", icon);
+                    using (RegistryKey f = cap.CreateSubKey("FileAssociations")) foreach (string t in FileTypes) f.SetValue(t, HtmlId);
+                    using (RegistryKey u = cap.CreateSubKey("URLAssociations")) foreach (string t in new string[] { "http", "https" }) u.SetValue(t, UrlId);
+                    using (RegistryKey m = cap.CreateSubKey("StartMenu")) m.SetValue("StartMenuInternet", "Icewolf");
+                }
+            }
+            using (RegistryKey r = root.CreateSubKey(Registered)) r.SetValue("Icewolf", Client + @"\Capabilities");
+            SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        public static void Unregister(RegistryKey root)
+        {
+            root.DeleteSubKeyTree(Client, false);
+            foreach (string id in new string[] { HtmlId, UrlId }) root.DeleteSubKeyTree(@"SOFTWARE\Classes\" + id, false);
+            using (RegistryKey r = root.OpenSubKey(Registered, true)) if (r != null) r.DeleteValue("Icewolf", false);
+            SHChangeNotify(0x08000000, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+
+        private static void SetDefault(RegistryKey parent, string sub, string value)
+        {
+            using (RegistryKey k = parent.CreateSubKey(sub)) k.SetValue("", value);
+        }
+
+        /// <summary>
+        /// "/open TARGET" comes from Windows, but the target can be written by any other program or web page.
+        /// Exactly one target is accepted - a web address or an existing web page file - and nothing else, so
+        /// it can never smuggle in browser switches.
+        /// </summary>
+        public static string[] SafeTarget(string[] args)
+        {
+            var none = new string[0];
+            if (args.Length < 2 || !string.Equals(args[0], OpenSwitch, StringComparison.OrdinalIgnoreCase)) return none;
+            string t = args[1];
+            if (t.IndexOf('"') >= 0) return none;
+            if (Regex.IsMatch(t, @"^https?://[^\s]+$", RegexOptions.IgnoreCase)) return new string[] { t };
+            try
+            {
+                if (Path.IsPathRooted(t) && File.Exists(t) &&
+                    Array.IndexOf(FileTypes, Path.GetExtension(t).ToLowerInvariant()) >= 0) return new string[] { Path.GetFullPath(t) };
+            }
+            catch (ArgumentException) { }
+            catch (NotSupportedException) { }
+            return none;
+        }
+    }
+
     // ------------------------------------------------------------------ installed version: per-user launcher
     /// <summary>
     /// Program Files\Icewolf\Icewolf.exe - what the Start menu, desktop and taskbar shortcuts start.
@@ -2207,7 +2601,7 @@ namespace Icewolf.Setup
     internal static class UserLauncher
     {
         private static readonly string[] LayerResources =
-            { "user.js", "userChrome.css", "userContent.css", "icewolf.ico" };
+            { "userChrome.css", "userContent.css", "icewolf.ico" };
 
         public static int Run(string[] args)
         {
@@ -2222,6 +2616,8 @@ namespace Icewolf.Setup
 
             try
             {
+                // A link opened by Windows comes first: nothing in it may be read as one of Icewolf's own switches.
+                if (Program.HasArg(args, DefaultBrowser.OpenSwitch)) args = DefaultBrowser.SafeTarget(args);
                 if (Program.HasArg(args, "/getem"))
                 {
                     // Start menu "Getem": Getem in its own window (GetemHost waits until the update is done)
@@ -2235,6 +2631,7 @@ namespace Icewolf.Setup
                 }
 
                 string exe = Paths.BrowserExe;
+                for (int i = 0; i < 40 && !File.Exists(exe); i++) Thread.Sleep(250);     // an update is just being swapped in
                 if (!File.Exists(exe))
                 {
                     MessageBox.Show("Icewolf's browser engine was not found - it may be updating right now.\n\n" +
@@ -2270,8 +2667,7 @@ namespace Icewolf.Setup
 
             bool changed = true;
             try { changed = !File.Exists(stampFile) || File.ReadAllText(stampFile).Trim() != stamp; } catch { }
-            bool missing = !File.Exists(Path.Combine(prof, "user.js")) ||
-                           !File.Exists(Path.Combine(chrome, "userChrome.css")) ||
+            bool missing = !File.Exists(Path.Combine(chrome, "userChrome.css")) ||
                            !File.Exists(Path.Combine(chrome, "userContent.css"));
             if (!changed && !missing) return;
 
@@ -2284,7 +2680,7 @@ namespace Icewolf.Setup
                 {
                     Log("Setting up this user's profile (" + (changed ? "new Icewolf version" : "files missing") + ")");
                     Directory.CreateDirectory(icons);
-                    Res.Extract("user.js", Path.Combine(prof, "user.js"));
+                    RemoveOldUserJs(prof);
                     Res.Extract("userChrome.css", Path.Combine(chrome, "userChrome.css"));
                     Res.Extract("userContent.css", Path.Combine(chrome, "userContent.css"));
                     Res.Extract("icewolf.ico", Path.Combine(icons, "main-window.ico"));
@@ -2306,6 +2702,18 @@ namespace Icewolf.Setup
                 }
                 finally { if (owner) mutex.ReleaseMutex(); }
             }
+        }
+
+        /// <summary>
+        /// Icewolf up to v1.7 kept its settings in the profile's user.js, which undid the user's own changes on
+        /// every start. They are the engine's defaults now. Only Icewolf's own file is removed.
+        /// </summary>
+        public static void RemoveOldUserJs(string profile)
+        {
+            string f = Path.Combine(profile, "user.js");
+            if (!File.Exists(f) || Engine.IsReparsePoint(f)) return;
+            string text = File.ReadAllText(f);
+            if (text.IndexOf("Icewolf - user.js", 0, Math.Min(text.Length, 400), StringComparison.Ordinal) >= 0) File.Delete(f);
         }
 
         /// <summary>Fingerprint of the profile files embedded in this launcher (changes with each Icewolf version).</summary>

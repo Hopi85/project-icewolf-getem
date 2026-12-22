@@ -35,9 +35,10 @@ PYTHON_ZIP = (f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHO
               "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3")
 DENO_ZIP = ("https://github.com/denoland/deno/releases/download/v2.9.8/deno-x86_64-pc-windows-msvc.zip",
             "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf")
+# Tor: aus dem dauerhaften Archiv - dist.torproject.org löscht alte Versionen, dann schlägt der Build fehl.
 # US-Zugang (STORY-12): Tor mit US-Ausgängen als Standard, wireproxy für eine eigene WireGuard-Datei.
-TOR_TAR = ("https://dist.torproject.org/torbrowser/16.0.3/tor-expert-bundle-windows-x86_64-16.0.3.tar.gz",
-           "b70cabe2b93b5b1fd144466e42afaabe7a1a470228912657b3b5776e9cb7a9f1")
+TOR_TAR = ("https://archive.torproject.org/tor-package-archive/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz",
+           "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9")
 WIREPROXY_TAR = ("https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
                  "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f")
 # Aus dem Tor-Paket nur das Programm und die Länderlisten (für ExitNodes {us}).

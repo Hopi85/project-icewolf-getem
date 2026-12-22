@@ -1,5 +1,10 @@
 {
   "policies": {
+    "AIControls": {
+      "Translations": {
+        "Value": "blocked"
+      }
+    },
     "ExtensionUpdate": true,
     "DisableTelemetry": true,
     "DisableFirefoxStudies": true,

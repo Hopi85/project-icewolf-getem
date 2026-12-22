@@ -88,7 +88,7 @@ Both versions include Getem 0.7.2, a video search and download tool that lives r
 | Other bloat | Firefox View, Pocket, screenshots, shopping checker, Reader View, promos, push notifications, autostart |
 | Branding | Icewolf everywhere: window, taskbar, About, Settings and Windows prompts |
 
-All settings are **locked**, so updates can't bring anything back.
+Telemetry, ads and AI settings are **locked**, so updates can't bring them back. Everything else can be changed in the settings, and your choice is kept.
 
 ---
 
@@ -98,19 +98,22 @@ All settings are **locked**, so updates can't bring anything back.
 - **Connections:** HTTPS-only mode, encrypted DNS (Quad9), no WebRTC IP leaks, TLS 1.2+.
 - **Hardening:** strict certificate pinning, no JavaScript in PDFs, add-ons injected by other programs are blocked.
 - **Fingerprinting:** Firefox's fingerprinting protection is on. LibreWolf's stricter "resist fingerprinting" mode is off, because it breaks dark mode and time zones.
-- **Verified engine:** every build and every update checks LibreWolf's official checksum and the digital signature of every program file (each one must be signed by LibreWolf's publisher; only Microsoft's C++ runtime files may carry Microsoft's signature). If anything doesn't match, it stops. Note: `icewolf.exe` itself is a rebranded copy of LibreWolf's signed `librewolf.exe`, so it carries no signature (Windows may warn about it, see the note on the setup above).
-- **Deliberate trade-offs (inherited from LibreWolf):** Google Safe Browsing is off (it would send data to Google), and certificate revocation is checked with CRLite instead of OCSP (OCSP tells the certificate authority which sites you visit). Encrypted DNS falls back to your normal DNS if Quad9 can't be reached, so the browser keeps working on networks that block it.
-- **The only connections left:** engine updates, uBlock filter lists, security blocklists and encrypted DNS. None of them sends browsing or usage data.
+- **Verified engine:** every build and every update checks LibreWolf's OpenPGP signature over the complete package (including the browser's own program code in `omni.ja`), the checksum, the announced version, and the Windows signature of every program file. LibreWolf's main key is built in; only keys approved by it are accepted. If anything doesn't match, nothing is installed. Note: `icewolf.exe` itself is a rebranded copy of LibreWolf's signed `librewolf.exe`, so it carries no signature (Windows may warn about it, see the note on the setup above).
+- **Updates that arrive:** the installed version prepares updates in the background, even while the browser is open, and installs them within seconds after you close it. Icewolf shows a bar when an update is waiting, and warns if updates keep failing.
+- **Phishing and malware protection:** encrypted DNS goes to Quad9, which blocks known dangerous websites. If Quad9 can't be reached, your normal DNS is used, so the browser keeps working on networks that block it; *Strict protection* in the Icewolf settings switches that off.
+- **Deliberate trade-offs (inherited from LibreWolf):** Google Safe Browsing is off. It can't be switched on, because LibreWolf has no access key for Google's service. Certificate revocation is checked with CRLite instead of OCSP (OCSP tells the certificate authority which sites you visit).
+- **The only connections left:** engine updates (including LibreWolf's public key from keys.openpgp.org), uBlock filter lists, security blocklists and encrypted DNS. None of them sends browsing or usage data.
 - **Getem** connects only while it runs: to the sites and catalogues you search or download from, and to PyPI to check for a new yt-dlp. With "Load via USA" on, Getem's own connections to Tubi and Pluto go through Tor or your WireGuard server.
 
 ---
 
 ## 💡 Good to know
 
-- **Logged out after closing?** Cookies are deleted when Icewolf closes (a LibreWolf default). To stay logged in: *Settings → Privacy & Security* → untick deleting cookies on close.
-- **Your own `librewolf.overrides.cfg` is not used.** Icewolf's settings are part of its program files, and LibreWolf's per-user overrides file is switched off: Icewolf runs its own browser scripts with full rights, and that file would run the same way, so any program on the PC could have used it to change the browser. Change settings in `user.js` (see below) instead.
-- **Netflix / Spotify don't play?** DRM (Widevine) is off by default, and Icewolf switches it off again on every start. To keep it on, open `user.js` in your profile folder (portable: `profile\user.js`), change `media.eme.enabled` to `true`, and restart Icewolf.
-- **A 3D site or game doesn't load?** WebGL is off for privacy. Set `webgl.disabled` to `false` in `user.js`.
+- **The most useful switches** are in *Settings → About Icewolf*: check for updates, stay signed in, protected video, notifications, strict protection and default browser. The page opens once after the installation.
+- **Logged out after closing?** Cookies are deleted when Icewolf closes. Switch on *Stay signed in to websites* there.
+- **Your own `librewolf.overrides.cfg` is not used.** Icewolf's settings are part of its program files, and LibreWolf's per-user overrides file is switched off: Icewolf runs its own browser scripts with full rights, and that file would run the same way, so any program on the PC could have used it to change the browser. Change settings in the browser or in `about:config` instead.
+- **Netflix / Spotify don't play?** Switch on *Play protected video* there (it downloads Google's Widevine component), wait a few minutes and restart Icewolf.
+- **A 3D site or game doesn't load?** WebGL is off for privacy. Set `webgl.disabled` to `false` in `about:config`.
 - **Pin to taskbar:** open the Start menu, right-click **Icewolf**, choose **Pin to taskbar**.
 - **Getem problem?** Errors appear in a message box. For details, send `getem-button-log.txt` (browser profile folder) plus `host-log.txt` and `server-log.txt` from Getem's `.cache` folder (installer: `%LOCALAPPDATA%\Icewolf\Getem\.cache`, portable: `getem\.cache`), and `launcher-log.txt` from `%APPDATA%\Icewolf` (installer).
 - **First start after installing or updating:** Icewolf unpacks Getem for your Windows account in the background (about 250 MB, a few seconds to a minute). If you click Getem during that time, it opens as soon as it's ready.
@@ -138,7 +141,7 @@ GitHub also builds Icewolf automatically every week and for every version tag (`
 |---|---|
 | `build.ps1`, `Build-Icewolf-Setup.bat` | Build script and one-click starter |
 | `setup/` | Installer, portable launcher and updater (C#) |
-| `icewolf/config/` | Browser settings: `user.js`, policies, locked prefs, theme (`userChrome.css`, `userContent.css`) |
+| `icewolf/config/` | Browser settings: defaults, policies, locked prefs, theme (`userChrome.css`, `userContent.css`) |
 | `icewolf/getem/` | Getem 0.7.2 (Python + React interface in `frontend/`), English, Icewolf colours |
 | `icewolf/getem-tab/` | Getem's browser-tab server, `build_runtime.py` (builds Getem's runtime) and `requirements-locked.txt` (package checksums) |
 | `setup/GetemHost.cs`, `setup/getem-tab.js` | Getem launcher and the in-browser button / menu entry |
